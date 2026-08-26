@@ -1,0 +1,71 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21
+  },
+  "configurePresets": [
+    {
+      "name": "esp32s3-8m",
+      "displayName": "ESP32-S3 · 8MB",
+      "description": "4 MB application and 3.875 MB LittleFS",
+      "generator": "Ninja",
+      "binaryDir": "build",
+      "cacheVariables": {
+        "IDF_TARGET": "esp32s3",
+        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "flashBaudRate",
+              "value": "2000000"
+            },
+            {
+              "type": "monitorBaudRate",
+              "value": "115200"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "esp32s3-16m",
+      "displayName": "ESP32-S3 · 16MB",
+      "description": "4 MB application and 11.875 MB LittleFS",
+      "generator": "Ninja",
+      "binaryDir": "build-16m",
+      "cacheVariables": {
+        "IDF_TARGET": "esp32s3",
+        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.defaults.16m"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "flashBaudRate",
+              "value": "2000000"
+            },
+            {
+              "type": "monitorBaudRate",
+              "value": "115200"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "esp32s3-8m-build",
+      "configurePreset": "esp32s3-8m"
+    },
+    {
+      "name": "esp32s3-16m-build",
+      "configurePreset": "esp32s3-16m"
+    }
+  ]
+}
