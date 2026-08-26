@@ -1,0 +1,607 @@
+#include "web_server.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "app_storage.h"
+#include "app_types.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_littlefs.h"
+#include "esp_wifi.h"
+#include "network.h"
+#include "web_page.h"
+
+namespace {
+constexpr const char* TAG = "web";
+constexpr size_t kMaxUploadBytes = 240 * 320 * sizeof(uint16_t) + 12;
+httpd_handle_t server;
+
+
+esp_err_t send_error(httpd_req_t* request, const char* status, const char* text) {
+    httpd_resp_set_status(request, status);
+    httpd_resp_set_type(request, "text/plain; charset=utf-8");
+    return httpd_resp_sendstr(request, text);
+}
+
+bool authorized(httpd_req_t* request) {
+    AppSnapshot snapshot = app_snapshot_copy();
+    char supplied[64] = {};
+    if (httpd_req_get_hdr_value_str(request, "X-Admin-Password", supplied, sizeof(supplied)) != ESP_OK) {
+        char query[256] = {};
+        if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
+            (httpd_query_key_value(query, "curPass", supplied, sizeof(supplied)) != ESP_OK &&
+             httpd_query_key_value(query, "password", supplied, sizeof(supplied)) != ESP_OK)) return false;
+    }
+    return std::strcmp(supplied, snapshot.settings.wifi_admin_password) == 0;
+}
+
+bool safe_name(const char* name) {
+    if (!name || !*name || std::strlen(name) > 64 || name[0] == '.') return false;
+    for (const char* character = name; *character; ++character) {
+        const bool allowed = (*character >= 'a' && *character <= 'z') ||
+                             (*character >= 'A' && *character <= 'Z') ||
+                             (*character >= '0' && *character <= '9') ||
+                             *character == '.' || *character == '-' || *character == '_';
+        if (!allowed) return false;
+    }
+    return std::strstr(name, "..") == nullptr;
+}
+
+bool request_name(httpd_req_t* request, const char* key, char* value, size_t value_size) {
+    char query[192] = {};
+    return httpd_req_get_url_query_str(request, query, sizeof(query)) == ESP_OK &&
+           httpd_query_key_value(query, key, value, value_size) == ESP_OK && safe_name(value);
+}
+
+bool request_value(httpd_req_t* request, const char* key, char* value, size_t value_size) {
+    char query[256] = {};
+    return httpd_req_get_url_query_str(request, query, sizeof(query)) == ESP_OK &&
+           httpd_query_key_value(query, key, value, value_size) == ESP_OK;
+}
+
+bool read_form(httpd_req_t* request, char* form, size_t form_size) {
+    if (request->content_len <= 0 || static_cast<size_t>(request->content_len) >= form_size) return false;
+    size_t received_total = 0;
+    while (received_total < static_cast<size_t>(request->content_len)) {
+        const int received = httpd_req_recv(request, form + received_total,
+            std::min<int>(request->content_len - received_total, form_size - received_total - 1));
+        if (received <= 0) return false;
+        received_total += received;
+    }
+    form[received_total] = '\0';
+    return true;
+}
+
+bool form_value(const char* form, const char* key, char* value, size_t value_size) {
+    return form && httpd_query_key_value(form, key, value, value_size) == ESP_OK;
+}
+
+size_t json_escape(char* output, size_t output_size, const char* input) {
+    if (!output_size) return 0;
+    size_t used = 0;
+    for (const unsigned char* cursor = reinterpret_cast<const unsigned char*>(input);
+         *cursor && used + 1 < output_size; ++cursor) {
+        if ((*cursor == '"' || *cursor == '\\') && used + 2 < output_size) {
+            output[used++] = '\\';
+            output[used++] = static_cast<char>(*cursor);
+        } else if (*cursor >= 0x20) {
+            output[used++] = static_cast<char>(*cursor);
+        } else {
+            output[used++] = '_';
+        }
+    }
+    output[used] = '\0';
+    return used;
+}
+
+bool append_format(char* output, size_t output_size, size_t& used,
+                   const char* format, ...) {
+    if (used >= output_size) return false;
+    va_list arguments;
+    va_start(arguments, format);
+    const int written = std::vsnprintf(output + used, output_size - used,
+                                       format, arguments);
+    va_end(arguments);
+    if (written < 0 || static_cast<size_t>(written) >= output_size - used) {
+        output[output_size - 1] = '\0';
+        return false;
+    }
+    used += static_cast<size_t>(written);
+    return true;
+}
+
+int find_wifi_profile(const Settings& settings, const char* ssid) {
+    const uint8_t count = std::min<uint8_t>(
+        settings.wifi_profile_count,
+        static_cast<uint8_t>(APP_WIFI_PROFILE_COUNT));
+    for (uint8_t index = 0; index < count; ++index) {
+        if (std::strcmp(settings.wifi_profiles[index].ssid, ssid) == 0) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+bool upsert_wifi_profile(Settings& settings, const char* ssid,
+                         const char* password) {
+    int index = find_wifi_profile(settings, ssid);
+    if (index < 0) {
+        if (settings.wifi_profile_count >= APP_WIFI_PROFILE_COUNT) return false;
+        index = settings.wifi_profile_count++;
+    }
+    strlcpy(settings.wifi_profiles[index].ssid, ssid,
+            sizeof(settings.wifi_profiles[index].ssid));
+    strlcpy(settings.wifi_profiles[index].password, password,
+            sizeof(settings.wifi_profiles[index].password));
+    return true;
+}
+
+bool remove_wifi_profile(Settings& settings, const char* ssid) {
+    const int found = find_wifi_profile(settings, ssid);
+    if (found < 0) return false;
+    const uint8_t index = static_cast<uint8_t>(found);
+    for (uint8_t next = index + 1; next < settings.wifi_profile_count; ++next) {
+        settings.wifi_profiles[next - 1] = settings.wifi_profiles[next];
+    }
+    settings.wifi_profiles[--settings.wifi_profile_count] = WifiProfile{};
+    if (settings.wifi_profile_count == 0) {
+        settings.wifi_last_success_index = 0;
+    } else if (settings.wifi_last_success_index > index) {
+        --settings.wifi_last_success_index;
+    } else if (settings.wifi_last_success_index == index) {
+        settings.wifi_last_success_index = 0;
+    }
+    return true;
+}
+
+void log_scan_heap(const char* phase) {
+    constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    ESP_LOGI(TAG, "Wi-Fi scan heap %s: free=%u largest=%u minimum=%u", phase,
+             static_cast<unsigned>(heap_caps_get_free_size(caps)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(caps)),
+             static_cast<unsigned>(heap_caps_get_minimum_free_size(caps)));
+}
+
+bool valid_r565(const char* path) {
+    FILE* file = std::fopen(path, "rb");
+    if (!file) return false;
+    uint8_t header[12] = {};
+    const bool header_ok = std::fread(header, 1, sizeof(header), file) == sizeof(header) &&
+                           std::memcmp(header, "R565", 4) == 0 && header[8] == 1;
+    const uint16_t width = header[4] | (header[5] << 8);
+    const uint16_t height = header[6] | (header[7] << 8);
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
+    std::fclose(file);
+    return header_ok && width > 0 && width <= 240 && height > 0 && height <= 320 &&
+           size == static_cast<long>(sizeof(header) + width * height * sizeof(uint16_t));
+}
+
+esp_err_t index_handler(httpd_req_t* request) {
+    httpd_resp_set_type(request, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(request, "Cache-Control",
+                       "no-store, no-cache, must-revalidate");
+    return httpd_resp_send(request, kWebIndex, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t status_handler(httpd_req_t* request) {
+    const AppSnapshot state = app_snapshot_copy();
+    size_t total = 0;
+    size_t used = 0;
+    esp_littlefs_info("littlefs", &total, &used);
+    // httpd has a deliberately small task stack. AppSnapshot is copied below,
+    // so keep the JSON and escape work buffers out of that task's stack.
+    static char response[2048];
+    size_t response_used = 0;
+    static char escaped_ssid[67];
+    static char escaped_bms_name[67];
+    static char escaped_nas_url[321];
+    static char escaped_nas_user[65];
+    json_escape(escaped_ssid, sizeof(escaped_ssid), network_sta_ssid());
+    json_escape(escaped_bms_name, sizeof(escaped_bms_name),
+                state.settings.bms_name);
+    json_escape(escaped_nas_url, sizeof(escaped_nas_url), state.settings.nas_url);
+    json_escape(escaped_nas_user, sizeof(escaped_nas_user), state.settings.nas_username);
+    bool okay = append_format(response, sizeof(response), response_used,
+        "{\"wifi\":%s,\"staConnected\":%s,\"staConfigured\":%s,"
+        "\"staFailed\":false,\"ssid\":\"%s\",\"staIp\":\"%s\","
+        "\"staIpv6\":\"%s\",\"rssi\":%d,\"activeProfile\":%u,"
+        "\"savedNetworks\":[",
+        state.wifi_connected ? "true" : "false",
+        state.wifi_connected ? "true" : "false",
+        state.settings.wifi_profile_count ? "true" : "false", escaped_ssid,
+        network_sta_ip(), network_sta_ipv6_ready() ? network_sta_ipv6() : "",
+        network_sta_rssi(), static_cast<unsigned>(network_active_profile()));
+    const uint8_t profile_count = std::min<uint8_t>(
+        state.settings.wifi_profile_count,
+        static_cast<uint8_t>(APP_WIFI_PROFILE_COUNT));
+    for (uint8_t index = 0; okay && index < profile_count; ++index) {
+        json_escape(escaped_ssid, sizeof(escaped_ssid),
+                    state.settings.wifi_profiles[index].ssid);
+        okay = append_format(response, sizeof(response), response_used,
+            "%s{\"ssid\":\"%s\",\"last\":%s,\"active\":%s}",
+            index ? "," : "", escaped_ssid,
+            index == state.settings.wifi_last_success_index ? "true" : "false",
+            index == network_active_profile() ? "true" : "false");
+    }
+    okay = okay && append_format(response, sizeof(response), response_used,
+        "],\"ap\":%s,\"apSsid\":\"JKBMS-SETUP\",\"apIp\":\"%s\","
+        "\"free\":%u,\"wifiEnabled\":%s,\"apEnabled\":%s,"
+        "\"bmsName\":\"%s\",\"brightness\":%u,\"rotation180\":%s,"
+        "\"sleepSec\":%u,\"gpsHz\":%u,"
+        "\"slideshowSec\":%u,\"nasUrl\":\"%s\",\"nasUser\":\"%s\",\"ble\":%s,"
+        "\"bms\":{\"valid\":%s,\"voltage\":%.2f,\"current\":%.2f,\"soc\":%u},"
+        "\"gps\":{\"valid\":%s,\"speed\":%.1f,\"satellites\":%u,"
+        "\"latitude\":%.7f,\"longitude\":%.7f}}",
+        network_ap_running() ? "true" : "false", network_ap_ip(),
+        static_cast<unsigned>(total >= used ? total - used : 0),
+        state.settings.wifi_enabled ? "true" : "false",
+        state.settings.wifi_ap_enabled ? "true" : "false",
+        escaped_bms_name, state.settings.brightness,
+        state.settings.display_rotation_180 ? "true" : "false",
+        static_cast<unsigned>(state.settings.sleep_sec),
+        state.settings.gps_update_hz,
+        state.settings.slideshow_sec, escaped_nas_url, escaped_nas_user, state.ble_connected ? "true" : "false",
+        state.bms.valid ? "true" : "false", state.bms.total_voltage,
+        state.bms.current, state.bms.soc,
+        state.gps.valid ? "true" : "false", state.gps.speed_kmh,
+        state.gps.satellites, state.gps.latitude, state.gps.longitude);
+    if (!okay) return send_error(request, "500 Internal Server Error",
+                                 "状态响应过长");
+    httpd_resp_set_type(request, "application/json");
+    return httpd_resp_sendstr(request, response);
+}
+
+esp_err_t upload_handler(httpd_req_t* request) {
+    if (!authorized(request)) return send_error(request, "401 Unauthorized", "密码错误");
+    char name[65] = {};
+    if (!request_name(request, "name", name, sizeof(name)))
+        return send_error(request, "400 Bad Request", "文件名无效");
+    const char* extension = std::strrchr(name, '.');
+    if (!extension || strcasecmp(extension, ".r565") != 0)
+        return send_error(request, "415 Unsupported Media Type", "仅支持 .r565");
+    if (request->content_len <= 12 || request->content_len > kMaxUploadBytes)
+        return send_error(request, "413 Payload Too Large", "R565 文件大小无效");
+    size_t total = 0, used = 0;
+    if (esp_littlefs_info("littlefs", &total, &used) != ESP_OK ||
+        total < used || static_cast<size_t>(request->content_len) > total - used)
+        return send_error(request, "507 Insufficient Storage", "LittleFS 空间不足");
+    char path[128];
+    std::snprintf(path, sizeof(path), "%s/images/%s.part", app_storage_mount_path(), name);
+    char directory[96];
+    std::snprintf(directory, sizeof(directory), "%s/images", app_storage_mount_path());
+    mkdir(directory, 0755);
+    FILE* file = std::fopen(path, "wb");
+    if (!file) return send_error(request, "507 Insufficient Storage", "无法创建文件");
+    char buffer[1024];
+    int remaining = request->content_len;
+    bool okay = true;
+    while (remaining > 0) {
+        const int received = httpd_req_recv(request, buffer, std::min<int>(remaining, sizeof(buffer)));
+        if (received <= 0 || std::fwrite(buffer, 1, received, file) != static_cast<size_t>(received)) {
+            okay = false;
+            break;
+        }
+        remaining -= received;
+    }
+    std::fclose(file);
+    if (!okay) { unlink(path); return send_error(request, "500 Internal Server Error", "上传失败"); }
+    if (!valid_r565(path)) {
+        unlink(path);
+        return send_error(request, "400 Bad Request", "R565 文件头、尺寸或长度无效");
+    }
+    char final_path[128];
+    std::snprintf(final_path, sizeof(final_path), "%s/images/%s", app_storage_mount_path(), name);
+    if (access(final_path, F_OK) == 0) {
+        unlink(path);
+        return send_error(request, "409 Conflict", "目标文件已存在");
+    }
+    if (rename(path, final_path) != 0) { unlink(path); return send_error(request, "500 Internal Server Error", "保存失败"); }
+    ESP_LOGI(TAG, "uploaded %s (%d bytes)", name, request->content_len);
+    return httpd_resp_sendstr(request, "上传完成");
+}
+
+esp_err_t storage_handler(httpd_req_t* request) {
+    size_t total = 0, used = 0;
+    esp_littlefs_info("littlefs", &total, &used);
+    char response[128];
+    std::snprintf(response, sizeof(response),
+                  "{\"total\":%u,\"used\":%u,\"free\":%u,\"ssid\":\"JKBMS-SETUP\",\"ip\":\"%s\"}",
+                  static_cast<unsigned>(total), static_cast<unsigned>(used),
+                  static_cast<unsigned>(total - used), network_ap_ip());
+    httpd_resp_set_type(request, "application/json");
+    return httpd_resp_sendstr(request, response);
+}
+
+esp_err_t list_handler(httpd_req_t* request) {
+    char directory[96];
+    std::snprintf(directory, sizeof(directory), "%s/images", app_storage_mount_path());
+    DIR* stream = opendir(directory);
+    httpd_resp_set_type(request, "application/json");
+    esp_err_t send_result = httpd_resp_sendstr_chunk(request, "{\"files\":[");
+    if (send_result != ESP_OK) {
+        if (stream) closedir(stream);
+        return send_result;
+    }
+    bool first = true;
+    if (stream) {
+        while (dirent* entry = readdir(stream)) {
+            if (!safe_name(entry->d_name) || !std::strrchr(entry->d_name, '.') || strcasecmp(std::strrchr(entry->d_name, '.'), ".r565") != 0) continue;
+            char name[65] = {};
+            strlcpy(name, entry->d_name, sizeof(name));
+            char path[192];
+            std::snprintf(path, sizeof(path), "%s/%s", directory, name);
+            struct stat info = {};
+            if (stat(path, &info) != 0) continue;
+            char item[160];
+            std::snprintf(item, sizeof(item), "%s{\"name\":\"%s\",\"size\":%u}", first ? "" : ",", name, static_cast<unsigned>(info.st_size));
+            send_result = httpd_resp_sendstr_chunk(request, item);
+            if (send_result != ESP_OK) break;
+            first = false;
+        }
+        closedir(stream);
+    }
+    if (send_result != ESP_OK) return send_result;
+    send_result = httpd_resp_sendstr_chunk(request, "]}");
+    if (send_result != ESP_OK) return send_result;
+    return httpd_resp_send_chunk(request, nullptr, 0);
+}
+
+esp_err_t delete_handler(httpd_req_t* request) {
+    if (!authorized(request)) return send_error(request, "401 Unauthorized", "密码错误");
+    char name[65] = {};
+    if (!request_name(request, "name", name, sizeof(name))) return send_error(request, "400 Bad Request", "文件名无效");
+    char path[128];
+    std::snprintf(path, sizeof(path), "%s/images/%s", app_storage_mount_path(), name);
+    if (unlink(path) != 0) return send_error(request, "404 Not Found", "文件不存在");
+    return httpd_resp_sendstr(request, "删除完成");
+}
+
+esp_err_t rename_handler(httpd_req_t* request) {
+    if (!authorized(request)) return send_error(request, "401 Unauthorized", "密码错误");
+    char old_name[65] = {}, new_name[65] = {};
+    if (!request_name(request, "name", old_name, sizeof(old_name)) ||
+        (!request_name(request, "to", new_name, sizeof(new_name)) &&
+         !request_name(request, "new", new_name, sizeof(new_name))))
+        return send_error(request, "400 Bad Request", "文件名无效");
+    const char* extension = std::strrchr(new_name, '.');
+    if (!extension || strcasecmp(extension, ".r565") != 0) return send_error(request, "415 Unsupported Media Type", "仅支持 .r565");
+    char old_path[128], new_path[128];
+    std::snprintf(old_path, sizeof(old_path), "%s/images/%s", app_storage_mount_path(), old_name);
+    std::snprintf(new_path, sizeof(new_path), "%s/images/%s", app_storage_mount_path(), new_name);
+    if (access(new_path, F_OK) == 0) return send_error(request, "409 Conflict", "目标文件已存在");
+    if (rename(old_path, new_path) != 0) return send_error(request, "404 Not Found", "文件不存在或无法改名");
+    return httpd_resp_sendstr(request, "重命名完成");
+}
+
+esp_err_t wifi_scan_handler(httpd_req_t* request) {
+    log_scan_heap("before");
+    // A previous interrupted scan may still own the driver's dynamic result
+    // list. Release it before asking the driver for another allocation.
+    esp_wifi_clear_ap_list();
+    wifi_mode_t previous_mode;
+    const esp_err_t mode_result = esp_wifi_get_mode(&previous_mode);
+    if (mode_result != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi scan mode query failed: %s", esp_err_to_name(mode_result));
+        return send_error(request, "503 Service Unavailable", "Wi-Fi 当前不可扫描");
+    }
+    // ESP-IDF does not support scanning in AP-only mode. The management AP is
+    // normally AP-only to save power, so temporarily add the unused STA role.
+    const bool restore_ap_mode = previous_mode == WIFI_MODE_AP;
+    if (restore_ap_mode) {
+        const esp_err_t apsta_result = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (apsta_result != ESP_OK) {
+            ESP_LOGW(TAG, "Wi-Fi scan enable STA failed: %s", esp_err_to_name(apsta_result));
+            return send_error(request, "503 Service Unavailable", "无法准备 Wi-Fi 扫描");
+        }
+    }
+    wifi_scan_config_t config = {};
+    config.show_hidden = false;
+    const esp_err_t result = esp_wifi_scan_start(&config, true);
+    if (result != ESP_OK) {
+        if (restore_ap_mode) esp_wifi_set_mode(WIFI_MODE_AP);
+        log_scan_heap("failed");
+        ESP_LOGW(TAG, "Wi-Fi scan start failed: %s", esp_err_to_name(result));
+        return send_error(request, "503 Service Unavailable",
+                          "Wi-Fi 当前不可扫描");
+    }
+    uint16_t count = 0;
+    if (esp_wifi_scan_get_ap_num(&count) != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        if (restore_ap_mode) esp_wifi_set_mode(WIFI_MODE_AP);
+        log_scan_heap("count-failed");
+        return send_error(request, "500 Internal Server Error", "无法读取扫描结果");
+    }
+    count = std::min<uint16_t>(count, 16);
+    httpd_resp_set_type(request, "application/json");
+    esp_err_t send_result = httpd_resp_sendstr_chunk(request, "{\"networks\":[");
+    char emitted[16][33] = {};
+    uint8_t emitted_count = 0;
+    for (uint16_t index = 0;
+         send_result == ESP_OK && index < count && emitted_count < 16; ++index) {
+        wifi_ap_record_t record = {};
+        if (esp_wifi_scan_get_ap_record(&record) != ESP_OK) break;
+        char ssid[33] = {};
+        strlcpy(ssid, reinterpret_cast<const char*>(record.ssid),
+                sizeof(ssid));
+        if (!ssid[0]) continue;
+        bool duplicate = false;
+        for (uint8_t emitted_index = 0; emitted_index < emitted_count;
+             ++emitted_index) {
+            if (std::strcmp(emitted[emitted_index], ssid) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        strlcpy(emitted[emitted_count], ssid, sizeof(emitted[emitted_count]));
+        char escaped_ssid[67];
+        json_escape(escaped_ssid, sizeof(escaped_ssid), ssid);
+        char item[160];
+        std::snprintf(item, sizeof(item), "%s{\"ssid\":\"%s\",\"rssi\":%d,\"channel\":%u,\"secure\":%s}",
+                      emitted_count ? "," : "", escaped_ssid,
+                      record.rssi, record.primary,
+                      record.authmode == WIFI_AUTH_OPEN ? "false" : "true");
+        send_result = httpd_resp_sendstr_chunk(request, item);
+        if (send_result == ESP_OK) ++emitted_count;
+    }
+    esp_wifi_clear_ap_list();
+    if (restore_ap_mode) {
+        const esp_err_t restore_result = esp_wifi_set_mode(WIFI_MODE_AP);
+        if (restore_result != ESP_OK) {
+            ESP_LOGW(TAG, "Wi-Fi scan restore AP failed: %s", esp_err_to_name(restore_result));
+        }
+    }
+    if (send_result == ESP_OK) {
+        send_result = httpd_resp_sendstr_chunk(request, "]}");
+    }
+    if (send_result == ESP_OK) {
+        send_result = httpd_resp_send_chunk(request, nullptr, 0);
+    }
+    log_scan_heap("after");
+    return send_result;
+}
+
+esp_err_t wifi_settings_handler(httpd_req_t* request) {
+    char form[512] = {};
+    const bool has_form = std::strcmp(request->uri, "/save") == 0 && read_form(request, form, sizeof(form));
+    AppSnapshot state = app_snapshot_copy();
+    char value[65] = {};
+    bool is_authorized = authorized(request);
+    if (!is_authorized && has_form && form_value(form, "curPass", value, sizeof(value)))
+        is_authorized = std::strcmp(value, state.settings.wifi_admin_password) == 0;
+    if (!is_authorized) return send_error(request, "401 Unauthorized", "密码错误");
+    const auto value_from_request = [&](const char* key) {
+        return request_value(request, key, value, sizeof(value)) || form_value(has_form ? form : nullptr, key, value, sizeof(value));
+    };
+    char requested_ssid[33] = {};
+    char requested_password[65] = {};
+    char delete_ssid[33] = {};
+    const bool has_ssid = request_value(request, "ssid", requested_ssid,
+                                        sizeof(requested_ssid)) ||
+        form_value(has_form ? form : nullptr, "ssid", requested_ssid,
+                   sizeof(requested_ssid));
+    const bool has_password = request_value(request, "password",
+                                            requested_password,
+                                            sizeof(requested_password)) ||
+        form_value(has_form ? form : nullptr, "staPass", requested_password,
+                   sizeof(requested_password));
+    const bool has_delete = request_value(request, "deleteSsid", delete_ssid,
+                                          sizeof(delete_ssid)) ||
+        form_value(has_form ? form : nullptr, "deleteSsid", delete_ssid,
+                   sizeof(delete_ssid));
+    bool network_settings_changed = has_delete || has_ssid;
+    if (has_delete) {
+        if (!remove_wifi_profile(state.settings, delete_ssid)) {
+            return send_error(request, "404 Not Found", "未找到该 Wi-Fi 配置");
+        }
+    } else if (has_ssid) {
+        if (!requested_ssid[0]) {
+            return send_error(request, "400 Bad Request", "Wi-Fi 名称不能为空");
+        }
+        const int existing = find_wifi_profile(state.settings, requested_ssid);
+        if (!has_password && existing >= 0) {
+            strlcpy(requested_password,
+                    state.settings.wifi_profiles[existing].password,
+                    sizeof(requested_password));
+        }
+        if (!upsert_wifi_profile(state.settings, requested_ssid,
+                                 requested_password)) {
+            return send_error(request, "409 Conflict", "最多保存 5 个 Wi-Fi");
+        }
+    }
+    if (value_from_request(has_form ? "wifiEnabled" : "enabled")) {
+        state.settings.wifi_enabled = std::strcmp(value, "0") != 0;
+        network_settings_changed = true;
+    }
+    if (value_from_request(has_form ? "apEnabled" : "ap")) {
+        state.settings.wifi_ap_enabled = std::strcmp(value, "0") != 0;
+        network_settings_changed = true;
+    }
+    if (value_from_request("bmsName") && value[0]) strlcpy(state.settings.bms_name, value, sizeof(state.settings.bms_name));
+    if (value_from_request("brightness")) state.settings.brightness = std::clamp(std::atoi(value), 25, 100);
+    if (value_from_request("displayRotation180"))
+        state.settings.display_rotation_180 = std::strcmp(value, "0") != 0;
+    if (value_from_request("sleepSec")) state.settings.sleep_sec = std::max(0, std::atoi(value));
+    if (value_from_request("gpsHz")) {
+        const int hz = std::atoi(value);
+        if (hz == 1 || hz == 2 || hz == 5 || hz == 10) state.settings.gps_update_hz = hz;
+    }
+    if (value_from_request("slideshowSec")) state.settings.slideshow_sec = std::clamp(std::atoi(value), 5, 60);
+    if (value_from_request("nasUrl")) strlcpy(state.settings.nas_url, value, sizeof(state.settings.nas_url));
+    if (value_from_request("nasUser")) strlcpy(state.settings.nas_username, value, sizeof(state.settings.nas_username));
+    if (value_from_request("nasPass") && value[0]) strlcpy(state.settings.nas_password, value, sizeof(state.settings.nas_password));
+    if (value_from_request("adminPass") && std::strlen(value) >= 4)
+        strlcpy(state.settings.wifi_admin_password, value, sizeof(state.settings.wifi_admin_password));
+    const esp_err_t result = app_storage_save(state.settings);
+    if (result != ESP_OK) return send_error(request, "500 Internal Server Error", "配置保存失败");
+    // Queue configuration only after the response has been accepted by httpd.
+    // Network changes are applied separately, so editing NAS/display settings
+    // never disconnects the configuration page.
+    const esp_err_t response = httpd_resp_sendstr(request, "配置已保存，正在应用");
+    if (response == ESP_OK) app_settings_request_update(state.settings, network_settings_changed);
+    return response;
+}
+}
+
+esp_err_t web_server_start() {
+    if (server) return ESP_OK;
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.stack_size = 6144;
+    config.max_uri_handlers = 20;
+    ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "start server");
+    const httpd_uri_t index = {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = nullptr};
+    const httpd_uri_t status = {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = nullptr};
+    const httpd_uri_t storage = {.uri = "/api/storage", .method = HTTP_GET, .handler = storage_handler, .user_ctx = nullptr};
+    const httpd_uri_t list = {.uri = "/api/images", .method = HTTP_GET, .handler = list_handler, .user_ctx = nullptr};
+    const httpd_uri_t upload = {.uri = "/api/image", .method = HTTP_POST, .handler = upload_handler, .user_ctx = nullptr};
+    const httpd_uri_t remove = {.uri = "/api/image/delete", .method = HTTP_POST, .handler = delete_handler, .user_ctx = nullptr};
+    const httpd_uri_t rename = {.uri = "/api/image/rename", .method = HTTP_POST, .handler = rename_handler, .user_ctx = nullptr};
+    const httpd_uri_t wifi_scan = {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = wifi_scan_handler, .user_ctx = nullptr};
+    const httpd_uri_t wifi_settings = {.uri = "/api/settings/wifi", .method = HTTP_POST, .handler = wifi_settings_handler, .user_ctx = nullptr};
+    // Keep the old management-page endpoints working while the UI migrates to /api/.
+    const httpd_uri_t legacy_status = {.uri = "/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = nullptr};
+    const httpd_uri_t legacy_space = {.uri = "/space", .method = HTTP_GET, .handler = storage_handler, .user_ctx = nullptr};
+    const httpd_uri_t legacy_list = {.uri = "/list", .method = HTTP_GET, .handler = list_handler, .user_ctx = nullptr};
+    const httpd_uri_t legacy_scan = {.uri = "/scan", .method = HTTP_GET, .handler = wifi_scan_handler, .user_ctx = nullptr};
+    const httpd_uri_t legacy_upload = {.uri = "/upload", .method = HTTP_POST, .handler = upload_handler, .user_ctx = nullptr};
+    const httpd_uri_t legacy_delete = {.uri = "/delete", .method = HTTP_POST, .handler = delete_handler, .user_ctx = nullptr};
+    const httpd_uri_t legacy_rename = {.uri = "/rename", .method = HTTP_POST, .handler = rename_handler, .user_ctx = nullptr};
+    const httpd_uri_t legacy_save = {.uri = "/save", .method = HTTP_POST, .handler = wifi_settings_handler, .user_ctx = nullptr};
+    httpd_register_uri_handler(server, &index);
+    httpd_register_uri_handler(server, &status);
+    httpd_register_uri_handler(server, &storage);
+    httpd_register_uri_handler(server, &list);
+    httpd_register_uri_handler(server, &upload);
+    httpd_register_uri_handler(server, &remove);
+    httpd_register_uri_handler(server, &rename);
+    httpd_register_uri_handler(server, &wifi_scan);
+    httpd_register_uri_handler(server, &wifi_settings);
+    httpd_register_uri_handler(server, &legacy_status);
+    httpd_register_uri_handler(server, &legacy_space);
+    httpd_register_uri_handler(server, &legacy_list);
+    httpd_register_uri_handler(server, &legacy_scan);
+    httpd_register_uri_handler(server, &legacy_upload);
+    httpd_register_uri_handler(server, &legacy_delete);
+    httpd_register_uri_handler(server, &legacy_rename);
+    httpd_register_uri_handler(server, &legacy_save);
+    return ESP_OK;
+}
+
+void web_server_stop() {
+    if (!server) return;
+    httpd_stop(server);
+    server = nullptr;
+}
+
+bool web_server_running() { return server != nullptr; }

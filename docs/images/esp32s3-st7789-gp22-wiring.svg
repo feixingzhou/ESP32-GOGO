@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" role="img" aria-labelledby="title desc">
+  <title id="title">ESP32-S3-WROOM GPIO 接线参考</title>
+  <desc id="desc">ST7789 显示屏、GPS 和按键与 ESP32-S3-WROOM 的通用 GPIO 映射</desc>
+  <style>
+    .bg{fill:#0b0d12}.card{fill:#151922;stroke:#42506a;stroke-width:2}.head{font:700 24px sans-serif;fill:#f5f7fb}.text{font:16px sans-serif;fill:#c9d1dc}.pin{font:600 16px monospace;fill:#62b0ff}.line{stroke:#62b0ff;stroke-width:2}.note{font:14px sans-serif;fill:#aab4c4}
+  </style>
+  <rect class="bg" width="960" height="440" rx="18"/>
+  <text class="head" x="480" y="42" text-anchor="middle">ESP32-S3-WROOM GPIO 接线参考</text>
+  <rect class="card" x="358" y="82" width="244" height="270" rx="16"/>
+  <text class="head" x="480" y="119" text-anchor="middle">ESP32-S3-WROOM</text>
+  <text class="pin" x="386" y="162">GPIO38  LCD MOSI</text>
+  <text class="pin" x="386" y="190">GPIO39  LCD CLK</text>
+  <text class="pin" x="386" y="218">GPIO45  LCD CS</text>
+  <text class="pin" x="386" y="246">GPIO19  LCD DC</text>
+  <text class="pin" x="386" y="274">GPIO20  LCD BL</text>
+  <text class="pin" x="386" y="302">GPIO40  GPS RX</text>
+  <text class="pin" x="386" y="330">GPIO48  GPS TX</text>
+  <rect class="card" x="52" y="144" width="196" height="106" rx="14"/>
+  <text class="head" x="150" y="184" text-anchor="middle">ST7789 LCD</text>
+  <text class="text" x="150" y="216" text-anchor="middle">SPI · 3.3V logic</text>
+  <rect class="card" x="712" y="144" width="196" height="106" rx="14"/>
+  <text class="head" x="810" y="184" text-anchor="middle">GPS</text>
+  <text class="text" x="810" y="216" text-anchor="middle">UART · common GND</text>
+  <line class="line" x1="248" y1="197" x2="358" y2="197"/>
+  <line class="line" x1="602" y1="302" x2="712" y2="197"/>
+  <text class="note" x="480" y="402" text-anchor="middle">请按所用模块的供电与电平规格接线；所有设备必须共地。</text>
+</svg>

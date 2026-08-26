@@ -1,0 +1,59 @@
+#include "app_types.h"
+
+#include <cstring>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+namespace {
+StaticSemaphore_t lock_storage;
+SemaphoreHandle_t lock = nullptr;
+AppSnapshot state;
+Settings pending_settings;
+bool settings_pending;
+bool pending_network_changed;
+
+void ensure_lock() {
+    if (lock == nullptr) {
+        lock = xSemaphoreCreateMutexStatic(&lock_storage);
+    }
+}
+}
+
+AppSnapshot app_snapshot_copy() {
+    ensure_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    AppSnapshot copy = state;
+    xSemaphoreGive(lock);
+    return copy;
+}
+
+void app_snapshot_update(const AppSnapshot& snapshot) {
+    ensure_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    state = snapshot;
+    xSemaphoreGive(lock);
+}
+
+void app_settings_request_update(const Settings& settings, bool network_changed) {
+    ensure_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    pending_settings = settings;
+    settings_pending = true;
+    pending_network_changed = network_changed;
+    xSemaphoreGive(lock);
+}
+
+bool app_settings_take_pending(Settings& settings, bool& network_changed) {
+    ensure_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const bool available = settings_pending;
+    if (available) {
+        settings = pending_settings;
+        settings_pending = false;
+        network_changed = pending_network_changed;
+        pending_network_changed = false;
+    }
+    xSemaphoreGive(lock);
+    return available;
+}

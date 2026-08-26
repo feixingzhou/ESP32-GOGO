@@ -1,0 +1,10 @@
+/build/
+/build-*/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/dependencies.lock
+/.vscode/settings.json
+*.pyc
+__pycache__/
+/tool/font/node_modules/
