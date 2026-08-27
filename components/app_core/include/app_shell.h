@@ -20,7 +20,7 @@ struct AppDescriptor {
 
 class AppShell {
 public:
-    void begin();
+    void begin(const AppDescriptor* apps, std::size_t count);
     AppId current() const { return current_; }
 
     void enter(AppId app);
@@ -40,8 +40,8 @@ private:
     uint8_t selected_ = 0;
     bool launcher_visible_ = false;
     uint32_t launcher_deadline_ = 0;
+    const AppDescriptor* apps_ = nullptr;
+    std::size_t app_count_ = 0;
 
     void select_next_enabled();
 };
-
-const AppDescriptor* app_descriptors(std::size_t& count);

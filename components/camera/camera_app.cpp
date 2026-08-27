@@ -38,9 +38,12 @@ constexpr int kPinD5 = 18;
 constexpr int kPinD6 = 17;
 constexpr int kPinD7 = 16;
 constexpr gpio_num_t kCameraPowerPin = GPIO_NUM_3;
-constexpr size_t kPreviewWidth = 240;
-constexpr size_t kPreviewHeight = 240;
-constexpr size_t kPreviewBufferBytes = kPreviewWidth * kPreviewHeight * sizeof(uint16_t);
+constexpr size_t kSensorPreviewWidth = 320;
+constexpr size_t kSensorPreviewHeight = 240;
+constexpr size_t kPortraitPreviewWidth = 240;
+constexpr size_t kPortraitPreviewHeight = 320;
+constexpr size_t kPreviewBufferBytes =
+    kSensorPreviewWidth * kSensorPreviewHeight * sizeof(uint16_t);
 constexpr size_t kJpegWorkingBufferBytes = 4096;
 constexpr uint32_t kSensorPowerSettleMs = 1000;
 constexpr uint32_t kSensorWarmupMs = 1000;
@@ -55,13 +58,14 @@ struct CameraRuntime {
     volatile bool running = false;
     bool initialized = false;
     uint16_t* decoded_pixels = nullptr;
+    uint16_t* portrait_pixels = nullptr;
     uint8_t* jpeg_working_buffer = nullptr;
 };
 
 CameraRuntime runtime;
 
 framesize_t configured_frame_size(const Settings& settings) {
-    return settings.camera_resolution == 1 ? FRAMESIZE_QQVGA : FRAMESIZE_240X240;
+    return settings.camera_resolution == 1 ? FRAMESIZE_QQVGA : FRAMESIZE_QVGA;
 }
 
 esp_err_t set_camera_power(bool enabled) {
@@ -107,7 +111,9 @@ esp_err_t initialize_sensor(const Settings& settings) {
     // the dedicated PSRAM preview buffer immediately before it is drawn.
     config.pixel_format = PIXFORMAT_JPEG;
     config.frame_size = requested_frame_size;
-    config.jpeg_quality = 12;
+    // Lower values mean higher JPEG quality. QVGA still fits comfortably in
+    // the dedicated 128 KB PSRAM frame slots at this setting.
+    config.jpeg_quality = 10;
     config.fb_count = 2;
     config.fb_location = CAMERA_FB_IN_PSRAM;
     config.grab_mode = CAMERA_GRAB_LATEST;
@@ -131,29 +137,51 @@ esp_err_t initialize_sensor(const Settings& settings) {
 }
 
 esp_err_t allocate_preview_buffers() {
-    runtime.decoded_pixels = static_cast<uint16_t*>(heap_caps_malloc(
-        kPreviewBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    // Cache-line alignment lets both the LCD SPI DMA path and the rotation
+    // loop operate on PSRAM without internal bounce buffers.
+    runtime.decoded_pixels = static_cast<uint16_t*>(heap_caps_aligned_alloc(
+        64, kPreviewBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    runtime.portrait_pixels = static_cast<uint16_t*>(heap_caps_aligned_alloc(
+        64, kPreviewBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     runtime.jpeg_working_buffer = static_cast<uint8_t*>(heap_caps_malloc(
         kJpegWorkingBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (runtime.decoded_pixels && runtime.jpeg_working_buffer) return ESP_OK;
+    if (runtime.decoded_pixels && runtime.portrait_pixels &&
+        runtime.jpeg_working_buffer) return ESP_OK;
 
     heap_caps_free(runtime.decoded_pixels);
+    heap_caps_free(runtime.portrait_pixels);
     heap_caps_free(runtime.jpeg_working_buffer);
     runtime.decoded_pixels = nullptr;
+    runtime.portrait_pixels = nullptr;
     runtime.jpeg_working_buffer = nullptr;
     return ESP_ERR_NO_MEM;
 }
 
 void free_preview_buffers() {
     heap_caps_free(runtime.decoded_pixels);
+    heap_caps_free(runtime.portrait_pixels);
     heap_caps_free(runtime.jpeg_working_buffer);
     runtime.decoded_pixels = nullptr;
+    runtime.portrait_pixels = nullptr;
     runtime.jpeg_working_buffer = nullptr;
 }
 
+void rotate_ccw_and_swap_rgb565(const uint16_t* source, uint16_t* destination,
+                                size_t width, size_t height) {
+    // 320x240 landscape -> 240x320 portrait. Byte swapping is folded into the
+    // same pass so the result can go straight to the big-endian ST7789 bus.
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            const uint16_t value = source[y * width + x];
+            destination[(width - 1 - x) * height + y] =
+                static_cast<uint16_t>((value << 8) | (value >> 8));
+        }
+    }
+}
+
 esp_err_t draw_jpeg_frame(const camera_fb_t& frame) {
-    if (!frame.buf || !runtime.decoded_pixels || !runtime.jpeg_working_buffer ||
-        frame.format != PIXFORMAT_JPEG) {
+    if (!frame.buf || !runtime.decoded_pixels || !runtime.portrait_pixels ||
+        !runtime.jpeg_working_buffer || frame.format != PIXFORMAT_JPEG) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -171,24 +199,20 @@ esp_err_t draw_jpeg_frame(const camera_fb_t& frame) {
     esp_jpeg_image_output_t output = {};
     ESP_RETURN_ON_ERROR(esp_jpeg_decode(&jpeg, &output), TAG, "decode JPEG");
     if (output.width == 0 || output.height == 0 ||
-        output.width > kPreviewWidth || output.height > kPreviewHeight) {
+        output.width > kSensorPreviewWidth ||
+        output.height > kSensorPreviewHeight) {
         return ESP_ERR_INVALID_SIZE;
     }
 
-    // The JPEG decoder writes host-endian RGB565, while the ST7789 consumes
-    // the high byte first. Swap in place once, then submit the whole frame as
-    // one DMA operation instead of issuing one SPI transaction per row.
-    const size_t pixel_count = output.width * output.height;
-    for (size_t index = 0; index < pixel_count; ++index) {
-        const uint16_t value = runtime.decoded_pixels[index];
-        runtime.decoded_pixels[index] =
-            static_cast<uint16_t>((value << 8) | (value >> 8));
-    }
-
-    const int x = (240 - output.width) / 2;
-    const int y = (320 - output.height) / 2;
-    return display_draw_rgb565(x, y, output.width, output.height,
-                               runtime.decoded_pixels, false);
+    rotate_ccw_and_swap_rgb565(runtime.decoded_pixels,
+                               runtime.portrait_pixels,
+                               output.width, output.height);
+    const int portrait_width = output.height;
+    const int portrait_height = output.width;
+    const int x = (static_cast<int>(kPortraitPreviewWidth) - portrait_width) / 2;
+    const int y = (static_cast<int>(kPortraitPreviewHeight) - portrait_height) / 2;
+    return display_draw_rgb565(x, y, portrait_width, portrait_height,
+                               runtime.portrait_pixels, false);
 }
 
 esp_err_t restart_sensor() {
@@ -276,7 +300,7 @@ esp_err_t camera_app_start(const Settings& settings) {
     display_clear();
     runtime.running = true;
     // JPEG decode and frame submission are hot paths; keep this small stack
-    // internal. Frame buffers and the 119 KB decode workspace remain in PSRAM.
+    // internal. Frame buffers and both QVGA workspaces remain in PSRAM.
     const BaseType_t created = xTaskCreatePinnedToCore(
         capture_task, "camera", 4096, nullptr, 5, &runtime.task, 0);
     if (created != pdPASS) {

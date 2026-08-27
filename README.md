@@ -20,7 +20,7 @@ NAS 应用与独立采集端 [ESP32-NAS-Monitor](https://github.com/feixingzhou/
 
 ```text
 components/   ESP-IDF 业务与平台组件
-  app_core/     应用注册、切换、共享状态与生命周期
+  app_core/     应用描述、切换、共享状态与生命周期基础
   bms_ble/      JK BMS BLE Central 客户端
   display/      ST7789、LVGL 显示服务
   gallery/      LittleFS 相册
@@ -37,6 +37,34 @@ tool/         字体与图片转换工具
 ```
 
 详见 [架构与扩展说明](docs/architecture.md)。
+
+## 应用模块注册框架
+
+应用的生命周期由 `main/app_module.h` 中的 `AppModule` 描述，统一包含：
+
+- `page`：把应用映射到当前 `AppPage`。
+- `start` / `stop`：进入、离开应用，以及进入深度休眠时的清理。
+- `update`：应用自己的周期任务和刷新判断。
+- `button`：处理短按、长按和双击。
+- `render`：绘制到 LVGL，或声明由应用组件自行占用屏幕。
+- `network_policy` / `keeps_gps_active`：声明 STA 运行策略和 GPS 生命周期需求。
+
+所有模块集中注册在 `main/main.cpp` 的 `kAppModules` 中。启动器列表会从该注册表自动生成，应用切换、按键分发、周期更新、页面映射和网络/GPS策略都通过当前模块查找，不需要再向多个 `switch` 添加分支。
+
+新增应用时，通常只需要：
+
+1. 在组件中实现应用功能及上述回调函数。
+2. 为应用增加一个 `AppId`。
+3. 在 `kAppModules` 增加一项注册，填写名称、回调和运行策略。
+
+```cpp
+{{AppId::EXAMPLE, "示例", true}, example_page,
+ example_start, example_stop, example_update,
+ example_button, example_render,
+ AppNetworkPolicy::OFFLINE, false},
+```
+
+删除应用时移除对应注册项和组件即可。需要共享网络、GPS或屏幕资源的应用，应在注册项中明确声明策略；相册、相机这类独立绘制应用使用自己的 `render` 回调，普通页面则复用 LVGL 渲染服务。
 
 ## 硬件与接线
 

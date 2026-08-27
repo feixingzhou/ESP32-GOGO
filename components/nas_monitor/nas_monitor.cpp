@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
@@ -17,7 +18,7 @@ namespace {
 SemaphoreHandle_t mutex; TaskHandle_t task_handle; esp_websocket_client_handle_t client;
 Settings settings; NasState state; std::atomic_bool active; std::atomic_uint32_t revision;
 constexpr const char* TAG = "nas";
-constexpr size_t kMaxSampleBytes = 1024;
+constexpr size_t kMaxSampleBytes = 2048;
 char sample_buffer[kMaxSampleBytes];
 size_t sample_received;
 bool sample_open;
@@ -50,16 +51,21 @@ void parse_sample(const char* payload, size_t length) {
   NasState next=nas_monitor_state_copy();
   cJSON* root=cJSON_ParseWithLength(payload,length); if (!root) { ESP_LOGW(TAG,"invalid sample JSON (%u bytes)",static_cast<unsigned>(length)); return; }
   auto number=[root](const char* k,float& out){ cJSON* v=cJSON_GetObjectItemCaseSensitive(root,k); if(!cJSON_IsNumber(v))return false; out=v->valuedouble; return true; };
+  auto unsigned_number=[root](const char* k,auto& out){ cJSON* v=cJSON_GetObjectItemCaseSensitive(root,k); if(!cJSON_IsNumber(v)||v->valuedouble<0)return false; out=static_cast<std::remove_reference_t<decltype(out)>>(v->valuedouble); return true; };
   number("cpu",next.cpu_percent);
   number("mem",next.memory_percent);
   number("cpu_temp",next.cpu_temperature_c);
+  if (!unsigned_number("cpu_mhz", next.cpu_frequency_mhz)) unsigned_number("cpu_freq_mhz", next.cpu_frequency_mhz);
+  unsigned_number("mem_total_bytes", next.memory_total_bytes);
+  if (!unsigned_number("mem_available_bytes", next.memory_available_bytes)) unsigned_number("mem_free_bytes", next.memory_available_bytes);
+  unsigned_number("fan_rpm", next.fan_rpm);
   cJSON* lan=cJSON_GetObjectItemCaseSensitive(root,"lan1");
   cJSON* rx=lan?cJSON_GetObjectItemCaseSensitive(lan,"rx_bps"):nullptr;
   cJSON* tx=lan?cJSON_GetObjectItemCaseSensitive(lan,"tx_bps"):nullptr;
   if(cJSON_IsNumber(rx)) next.lan_rx_bps=rx->valuedouble;
   if(cJSON_IsNumber(tx)) next.lan_tx_bps=tx->valuedouble;
   cJSON* disks=cJSON_GetObjectItemCaseSensitive(root,"disks");
-  if(cJSON_IsArray(disks)) for(size_t i=0;i<APP_NAS_DISK_COUNT;++i){cJSON* disk=cJSON_GetArrayItem(disks,i);cJSON* used=disk?cJSON_GetObjectItemCaseSensitive(disk,"used_pct"):nullptr;cJSON* online=disk?cJSON_GetObjectItemCaseSensitive(disk,"online"):nullptr;next.disk_online[i]=cJSON_IsTrue(online);if(cJSON_IsNumber(used))next.disk_used_percent[i]=used->valuedouble;}
+  if(cJSON_IsArray(disks)) for(size_t i=0;i<APP_NAS_DISK_COUNT;++i){cJSON* disk=cJSON_GetArrayItem(disks,i);cJSON* used=disk?cJSON_GetObjectItemCaseSensitive(disk,"used_pct"):nullptr;cJSON* online=disk?cJSON_GetObjectItemCaseSensitive(disk,"online"):nullptr;cJSON* name=disk?cJSON_GetObjectItemCaseSensitive(disk,"name"):nullptr;next.disk_online[i]=cJSON_IsTrue(online);if(cJSON_IsNumber(used))next.disk_used_percent[i]=used->valuedouble;if(disk){auto disk_number=[disk](const char* k,uint64_t& out){cJSON* v=cJSON_GetObjectItemCaseSensitive(disk,k);if(!cJSON_IsNumber(v)||v->valuedouble<0)return false;out=static_cast<uint64_t>(v->valuedouble);return true;};if(!disk_number("total_bytes",next.disk_total_bytes[i]))disk_number("size_bytes",next.disk_total_bytes[i]);if(!disk_number("available_bytes",next.disk_available_bytes[i]))disk_number("free_bytes",next.disk_available_bytes[i]);if(cJSON_IsString(name)&&name->valuestring)strlcpy(next.disk_name[i],name->valuestring,sizeof(next.disk_name[i]));}}
   next.valid=true; cJSON_Delete(root); publish(next);
 }
 void event(void*, esp_event_base_t, int32_t id, void* raw) {

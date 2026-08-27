@@ -612,10 +612,11 @@ bool uiFontSupports(const char* text) {
   return true;
 }
 
-void addPageDots(lv_obj_t* parent, uint8_t selected) {
-  // LVGL Pro component: 54x8, centered at y=307.
-  const int start = 93;
-  for (uint8_t i = 0; i < 4; ++i) {
+void addPageDots(lv_obj_t* parent, uint8_t selected, uint8_t count = 4) {
+  // Keep the indicator centered regardless of an application's page count.
+  const int span = count > 0 ? (count - 1) * 15 + 8 : 0;
+  const int start = (SCREEN_W - span) / 2;
+  for (uint8_t i = 0; i < count; ++i) {
     lv_obj_t* dot = lv_obj_create(parent);
     lv_obj_remove_style_all(dot);
     lv_obj_set_pos(dot, start + i * 15, i == selected ? 307 : 308);
@@ -627,7 +628,9 @@ void addPageDots(lv_obj_t* parent, uint8_t selected) {
 }
 
 void loadPage(lv_obj_t* screen, Page page) {
-  if (activePage == page) return;
+  // NAS has three physical screens under one AppPage. Do not suppress their
+  // transition merely because the logical page category is unchanged.
+  if (activePage == page && lv_screen_active() == screen) return;
   // The cell page has a dense 24-card grid. Rendering two full screens during
   // a slide animation can hold the LVGL task long enough to starve IDLE1.
   if (page == Page::CELLS) {

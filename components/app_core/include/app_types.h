@@ -123,10 +123,17 @@ struct NasState {
     float cpu_percent = 0.0f;
     float memory_percent = 0.0f;
     float cpu_temperature_c = 0.0f;
+    uint32_t cpu_frequency_mhz = 0;
+    uint64_t memory_total_bytes = 0;
+    uint64_t memory_available_bytes = 0;
+    uint16_t fan_rpm = 0;
     uint32_t lan_rx_bps = 0;
     uint32_t lan_tx_bps = 0;
     float disk_used_percent[APP_NAS_DISK_COUNT] = {};
     bool disk_online[APP_NAS_DISK_COUNT] = {};
+    uint64_t disk_total_bytes[APP_NAS_DISK_COUNT] = {};
+    uint64_t disk_available_bytes[APP_NAS_DISK_COUNT] = {};
+    char disk_name[APP_NAS_DISK_COUNT][16] = {};
 };
 
 enum class AppPage : uint8_t {
@@ -157,6 +164,7 @@ struct AppSnapshot {
     uint32_t gps_revision = 0;
     uint32_t weather_revision = 0;
     uint32_t nas_revision = 0;
+    uint8_t nas_page = 0;
     bool launcher_visible = false;
     const char* launcher_app_name = "";
     uint8_t launcher_selected = 0;

@@ -1,26 +1,13 @@
 #include "app_shell.h"
 
-namespace {
-constexpr AppDescriptor kApps[] = {
-    {AppId::BMS, "仪表", true},
-    {AppId::SETTINGS, "设置", true},
-    {AppId::GALLERY, "相册", true},
-    {AppId::NAS, "NAS", true},
-    {AppId::CAMERA, "相机", true},
-};
-}
-
-const AppDescriptor* app_descriptors(std::size_t& count) {
-    count = sizeof(kApps) / sizeof(kApps[0]);
-    return kApps;
-}
-
-void AppShell::begin() {
+void AppShell::begin(const AppDescriptor* apps, std::size_t count) {
+    apps_ = apps;
+    app_count_ = count;
     current_ = AppId::CLOCK;
     selected_ = 0;
     launcher_visible_ = false;
     launcher_deadline_ = 0;
-    if (!kApps[selected_].enabled) select_next_enabled();
+    if (apps_ && app_count_ && !apps_[selected_].enabled) select_next_enabled();
 }
 
 void AppShell::enter(AppId app) {
@@ -53,30 +40,30 @@ bool AppShell::update(uint32_t now_ms) {
 }
 
 const AppDescriptor& AppShell::selected() const {
-    return kApps[selected_];
+    return apps_[selected_];
 }
 
 uint8_t AppShell::selected_enabled_index() const {
     uint8_t result = 0;
     for (uint8_t index = 0; index < selected_; ++index) {
-        if (kApps[index].enabled) ++result;
+        if (apps_[index].enabled) ++result;
     }
     return result;
 }
 
 uint8_t AppShell::enabled_count() const {
     uint8_t result = 0;
-    for (const auto& app : kApps) {
-        if (app.enabled) ++result;
+    for (std::size_t index = 0; index < app_count_; ++index) {
+        if (apps_[index].enabled) ++result;
     }
     return result;
 }
 
 void AppShell::select_next_enabled() {
-    const uint8_t count = sizeof(kApps) / sizeof(kApps[0]);
-    for (uint8_t step = 1; step <= count; ++step) {
-        const uint8_t candidate = (selected_ + step) % count;
-        if (kApps[candidate].enabled) {
+    if (!apps_ || app_count_ == 0) return;
+    for (std::size_t step = 1; step <= app_count_; ++step) {
+        const std::size_t candidate = (selected_ + step) % app_count_;
+        if (apps_[candidate].enabled) {
             selected_ = candidate;
             return;
         }

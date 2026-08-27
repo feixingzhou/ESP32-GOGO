@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <iterator>
 
 #include "app_shell.h"
+#include "app_module.h"
 #include "app_storage.h"
 #include "app_types.h"
 #include "app_ui.h"
@@ -52,6 +54,7 @@ constexpr uint32_t kClockWifiMaxSessionMs = 60000;
 AppSnapshot snapshot;
 AppShell app_shell;
 uint8_t bms_page;
+uint8_t nas_page;
 uint8_t setting_selected;
 bool setting_editing;
 uint32_t last_activity_ms;
@@ -75,6 +78,81 @@ uint32_t wifi_session_started_ms;
 uint32_t wifi_session_fetch_revision;
 uint32_t next_clock_wifi_refresh_ms;
 
+AppPage clock_page();
+AppPage bms_page_id();
+AppPage settings_page();
+AppPage gallery_page();
+AppPage nas_page();
+AppPage camera_page();
+esp_err_t start_noop();
+esp_err_t start_bms_module();
+esp_err_t start_settings_module();
+esp_err_t start_gallery_module();
+esp_err_t start_nas_module();
+esp_err_t start_camera_module();
+void stop_noop(AppStopReason reason);
+void stop_bms_module(AppStopReason reason);
+void stop_settings_module(AppStopReason reason);
+void stop_gallery_module(AppStopReason reason);
+void stop_nas_module(AppStopReason reason);
+void stop_camera_module(AppStopReason reason);
+void update_clock_module(uint32_t current_ms);
+void update_bms_module(uint32_t current_ms);
+void update_settings_module(uint32_t current_ms);
+void update_gallery_module(uint32_t current_ms);
+void update_nas_module(uint32_t current_ms);
+void update_camera_module(uint32_t current_ms);
+void button_clock_module(button_event_t event);
+void button_bms_module(button_event_t event);
+void button_settings_module(button_event_t event);
+void button_gallery_module(button_event_t event);
+void button_nas_module(button_event_t event);
+void button_camera_module(button_event_t event);
+bool render_lvgl_module(const AppSnapshot& current_snapshot);
+bool render_owned_module(const AppSnapshot& current_snapshot);
+
+constexpr AppModule kAppModules[] = {
+    {{AppId::CLOCK, "时钟", false}, clock_page, start_noop, stop_noop,
+     update_clock_module, button_clock_module, render_lvgl_module,
+     AppNetworkPolicy::CLOCK_REFRESH, false},
+    {{AppId::BMS, "仪表", true}, bms_page_id, start_bms_module, stop_bms_module,
+     update_bms_module, button_bms_module, render_lvgl_module,
+     AppNetworkPolicy::OFFLINE, true},
+    {{AppId::SETTINGS, "设置", true}, settings_page, start_settings_module,
+     stop_settings_module, update_settings_module, button_settings_module,
+     render_lvgl_module, AppNetworkPolicy::OFFLINE, false},
+    {{AppId::GALLERY, "相册", true}, gallery_page, start_gallery_module,
+     stop_gallery_module, update_gallery_module, button_gallery_module,
+     render_owned_module, AppNetworkPolicy::OFFLINE, false},
+    {{AppId::NAS, "NAS", true}, nas_page, start_nas_module, stop_nas_module,
+     update_nas_module, button_nas_module, render_lvgl_module,
+     AppNetworkPolicy::CONTINUOUS, false},
+    {{AppId::CAMERA, "相机", true}, camera_page, start_camera_module,
+     stop_camera_module, update_camera_module, button_camera_module,
+     render_owned_module, AppNetworkPolicy::OFFLINE, false},
+};
+
+template <std::size_t N>
+constexpr std::array<AppDescriptor, N> module_descriptors(
+    const AppModule (&modules)[N]) {
+    std::array<AppDescriptor, N> descriptors = {};
+    for (std::size_t index = 0; index < N; ++index) {
+        descriptors[index] = modules[index].descriptor;
+    }
+    return descriptors;
+}
+
+constexpr auto kAppDescriptors = module_descriptors(kAppModules);
+
+const AppModule& module_for(AppId id) {
+    for (const auto& module : kAppModules) {
+        if (module.descriptor.id == id) return module;
+    }
+    return kAppModules[0];
+}
+
+const AppModule& current_module() { return module_for(app_shell.current()); }
+
 uint32_t now_ms() { return esp_timer_get_time() / 1000ULL; }
 
 template <typename T, std::size_t N>
@@ -85,8 +163,6 @@ T next_option(T current, const T (&options)[N]) {
     return options[0];
 }
 
-bool bms_app_active() { return app_shell.current() == AppId::BMS; }
-
 void sync_navigation_snapshot() {
     snapshot.launcher_visible = app_shell.launcher_visible();
     snapshot.launcher_app_name = app_shell.selected().name;
@@ -94,31 +170,9 @@ void sync_navigation_snapshot() {
     snapshot.launcher_count = app_shell.enabled_count();
     snapshot.settings_selected = setting_selected;
     snapshot.settings_editing = setting_editing;
+    snapshot.nas_page = nas_page;
 
-    switch (app_shell.current()) {
-        case AppId::CLOCK:
-            snapshot.page = AppPage::CLOCK;
-            break;
-        case AppId::BMS: {
-            constexpr AppPage pages[] = {
-                AppPage::INSTRUMENT, AppPage::BMS, AppPage::CELLS, AppPage::GPS,
-            };
-            snapshot.page = pages[bms_page % std::size(pages)];
-            break;
-        }
-        case AppId::SETTINGS:
-            snapshot.page = AppPage::SETTINGS;
-            break;
-        case AppId::GALLERY:
-            snapshot.page = AppPage::GALLERY;
-            break;
-        case AppId::NAS:
-            snapshot.page = AppPage::NAS;
-            break;
-        case AppId::CAMERA:
-            snapshot.page = AppPage::CAMERA;
-            break;
-    }
+    snapshot.page = current_module().page();
 }
 
 void publish_snapshot() {
@@ -129,8 +183,7 @@ void publish_snapshot() {
 
 void render_current() {
     publish_snapshot();
-    const bool rendered = app_shell.current() == AppId::GALLERY ||
-                          app_shell.current() == AppId::CAMERA || app_ui_render(snapshot);
+    const bool rendered = current_module().render(snapshot);
     if (!rendered) return;
     last_render_ms = now_ms();
     last_rendered_bms_revision = snapshot.bms_revision;
@@ -141,15 +194,18 @@ void render_current() {
 }
 
 void update_gps_lifecycle() {
-    const esp_err_t result = bms_app_active() ? gps_start() : (gps_stop(), ESP_OK);
+    const esp_err_t result = current_module().keeps_gps_active
+                                 ? gps_start()
+                                 : (gps_stop(), ESP_OK);
     if (result != ESP_OK) {
         ESP_LOGW(TAG, "update GPS lifecycle: %s", esp_err_to_name(result));
     }
 }
 
 NetworkStaPowerSave active_sta_power_save() {
-    return app_shell.current() == AppId::NAS ? NetworkStaPowerSave::NONE
-                                             : NetworkStaPowerSave::MIN_MODEM;
+    return current_module().network_policy == AppNetworkPolicy::CONTINUOUS
+               ? NetworkStaPowerSave::NONE
+               : NetworkStaPowerSave::MIN_MODEM;
 }
 
 void sync_web_server() {
@@ -181,7 +237,8 @@ void stop_wifi_session() {
 }
 
 void request_clock_wifi_refresh(uint32_t current_ms) {
-    if (app_shell.current() != AppId::CLOCK || wifi_session_active ||
+    if (current_module().network_policy != AppNetworkPolicy::CLOCK_REFRESH ||
+        wifi_session_active ||
         !snapshot.settings.wifi_enabled) return;
     wifi_session_fetch_revision = weather_fetch_revision();
     wifi_session_started_ms = current_ms;
@@ -202,7 +259,8 @@ void request_clock_wifi_refresh(uint32_t current_ms) {
 }
 
 void update_wireless_lifecycle(uint32_t current_ms) {
-    if (app_shell.current() == AppId::NAS) {
+    const AppNetworkPolicy policy = current_module().network_policy;
+    if (policy == AppNetworkPolicy::CONTINUOUS) {
         if (!wifi_session_active && snapshot.settings.wifi_enabled) {
             wifi_session_active = true;
             const esp_err_t result = network_set_sta_active(
@@ -217,7 +275,7 @@ void update_wireless_lifecycle(uint32_t current_ms) {
         return;
     }
     nas_monitor_set_active(false);
-    if (app_shell.current() != AppId::CLOCK) {
+    if (policy != AppNetworkPolicy::CLOCK_REFRESH) {
         if (wifi_session_active) stop_wifi_session();
         return;
     }
@@ -269,60 +327,67 @@ void persist_runtime_state() {
     app_storage_save(snapshot.settings);
 }
 
-void stop_bms_app() {
-    bms_ble_stop();
-    bms_info_request_sent = false;
-    bms_status_request_sent = false;
-    update_gps_lifecycle();
+AppPage clock_page() { return AppPage::CLOCK; }
+
+AppPage bms_page_id() {
+    constexpr AppPage pages[] = {
+        AppPage::INSTRUMENT, AppPage::BMS, AppPage::CELLS, AppPage::GPS,
+    };
+    return pages[bms_page % std::size(pages)];
 }
 
-void go_home() {
-    const AppId previous = app_shell.current();
-    if (previous == AppId::GALLERY) gallery_exit();
-    if (previous == AppId::CAMERA) camera_app_stop();
-    app_shell.go_home();
-    if (previous == AppId::NAS) {
-        // Keep the existing STA association and only change its policy from
-        // NAS (no power save) to the clock refresh window (minimum modem PS).
-        wifi_session_active = false;
-        wifi_session_saw_connection = false;
-        wifi_was_connected = false;
-    }
-    if (previous == AppId::BMS) stop_bms_app();
-    else update_gps_lifecycle();
-    request_clock_wifi_refresh(now_ms());
-    setting_editing = false;
-    render_current();
-}
+AppPage settings_page() { return AppPage::SETTINGS; }
+AppPage gallery_page() { return AppPage::GALLERY; }
+AppPage nas_page() { return AppPage::NAS; }
+AppPage camera_page() { return AppPage::CAMERA; }
 
-void start_bms_app() {
+esp_err_t start_noop() { return ESP_OK; }
+void stop_noop(AppStopReason) {}
+
+esp_err_t start_bms_module() {
     stop_wifi_session();
-    app_shell.enter(AppId::BMS);
     bms_page = 0;
     bms_info_request_sent = false;
     bms_status_request_sent = false;
     bms_ble_start();
-    gps_start();
-    render_current();
+    const esp_err_t gps_result = gps_start();
+    if (gps_result != ESP_OK) {
+        ESP_LOGW(TAG, "start BMS GPS: %s", esp_err_to_name(gps_result));
+    }
+    return ESP_OK;
 }
 
-void enter_settings() {
+void stop_bms_module(AppStopReason) {
+    bms_ble_stop();
+    bms_info_request_sent = false;
+    bms_status_request_sent = false;
+    gps_stop();
+}
+
+esp_err_t start_settings_module() {
     stop_wifi_session();
-    app_shell.enter(AppId::SETTINGS);
     setting_selected = 0;
     setting_editing = false;
-    render_current();
+    return ESP_OK;
 }
 
-void enter_gallery() {
+void stop_settings_module(AppStopReason reason) {
+    if (reason != AppStopReason::SLEEP) return;
+    const esp_err_t result = app_storage_save(snapshot.settings);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "save settings before sleep: %s", esp_err_to_name(result));
+    }
+}
+
+esp_err_t start_gallery_module() {
     stop_wifi_session();
-    app_shell.enter(AppId::GALLERY);
-    publish_snapshot();
-    gallery_enter(snapshot.settings.slideshow_sec);
+    return gallery_enter(snapshot.settings.slideshow_sec);
 }
 
-void enter_nas() {
-    app_shell.enter(AppId::NAS);
+void stop_gallery_module(AppStopReason) { gallery_exit(); }
+
+esp_err_t start_nas_module() {
+    nas_page = 0;
     if (snapshot.settings.wifi_enabled) {
         wifi_session_active = true;
         const esp_err_t result = network_set_sta_active(
@@ -334,19 +399,48 @@ void enter_nas() {
     }
     sync_web_server();
     nas_monitor_set_active(true);
-    render_current();
+    return ESP_OK;
 }
 
-void enter_camera() {
+void stop_nas_module(AppStopReason) {
+    nas_monitor_set_active(false);
+    // The AP is user-owned. Leave the STA association intact and let the
+    // clock module decide when its next bounded refresh window begins.
+    wifi_session_active = false;
+    wifi_session_saw_connection = false;
+    wifi_was_connected = false;
+}
+
+esp_err_t start_camera_module() {
     stop_wifi_session();
     const esp_err_t result = camera_app_start(snapshot.settings);
     if (result != ESP_OK) {
         ESP_LOGW(TAG, "start camera: %s", esp_err_to_name(result));
         app_ui_show_message("相机不可用", "请检查相机模块与网页设置");
-        return;
     }
-    app_shell.enter(AppId::CAMERA);
-    publish_snapshot();
+    return result;
+}
+
+void stop_camera_module(AppStopReason) { camera_app_stop(); }
+
+bool render_lvgl_module(const AppSnapshot& current_snapshot) {
+    return app_ui_render(current_snapshot);
+}
+
+bool render_owned_module(const AppSnapshot&) {
+    // Gallery and camera own the panel while active. Their worker/component
+    // performs the actual drawing; publishing the snapshot is still useful.
+    return true;
+}
+
+void go_home() {
+    const AppModule& previous = current_module();
+    app_shell.go_home();
+    previous.stop(AppStopReason::NAVIGATION);
+    update_gps_lifecycle();
+    request_clock_wifi_refresh(now_ms());
+    setting_editing = false;
+    render_current();
 }
 
 void enter_selected_app() {
@@ -355,14 +449,11 @@ void enter_selected_app() {
         render_current();
         return;
     }
-    switch (app_shell.selected().id) {
-        case AppId::BMS: start_bms_app(); break;
-        case AppId::SETTINGS: enter_settings(); break;
-        case AppId::GALLERY: enter_gallery(); break;
-        case AppId::NAS: enter_nas(); break;
-        case AppId::CAMERA: enter_camera(); break;
-        case AppId::CLOCK: break;
-    }
+    const AppModule& module = module_for(app_shell.selected().id);
+    const esp_err_t result = module.start();
+    if (result != ESP_OK) return;
+    app_shell.enter(module.descriptor.id);
+    render_current();
 }
 
 void apply_network_settings() {
@@ -426,12 +517,17 @@ void save_and_exit_settings() {
 }
 
 void enter_sleep() {
-    if (app_shell.current() == AppId::SETTINGS) app_storage_save(snapshot.settings);
-    if (app_shell.current() == AppId::GALLERY) gallery_exit();
-    if (app_shell.current() == AppId::CAMERA) camera_app_stop();
+    const AppModule& sleeping_module = current_module();
+    sleeping_module.stop(AppStopReason::SLEEP);
     app_ui_show_message("正在休眠", "松开按键后进入低功耗模式");
     if (board_power_wait_for_button_release(2000) != ESP_OK) {
         ESP_LOGW(TAG, "sleep cancelled because wake input is still active");
+        const esp_err_t restart_result = sleeping_module.start();
+        if (restart_result != ESP_OK) {
+            ESP_LOGW(TAG, "resume app after cancelled sleep: %s",
+                     esp_err_to_name(restart_result));
+            app_shell.go_home();
+        }
         render_current();
         last_activity_ms = now_ms();
         return;
@@ -454,62 +550,70 @@ void handle_button(button_event_t event) {
         return;
     }
 
-    switch (app_shell.current()) {
-        case AppId::CLOCK:
-            // Any interaction that brings the clock/launcher to the foreground
-            // also requests a fresh time/weather window instead of waiting for
-            // the 30-minute cadence.
-            request_clock_wifi_refresh(now_ms());
-            if (event == BUTTON_EVENT_SHORT) {
-                app_shell.show_or_select_next(now_ms());
-                render_current();
-            } else if (event == BUTTON_EVENT_LONG) {
-                enter_selected_app();
-            } else if (event == BUTTON_EVENT_DOUBLE) {
-                app_shell.hide_launcher();
-                render_current();
-            }
-            break;
-        case AppId::BMS:
-            if (event == BUTTON_EVENT_SHORT) {
-                bms_page = (bms_page + 1) % 4;
-                render_current();
-            } else if (event == BUTTON_EVENT_DOUBLE) {
-                go_home();
-            }
-            break;
-        case AppId::SETTINGS:
-            if (event == BUTTON_EVENT_SHORT) {
-                if (setting_editing) modify_selected_setting();
-                else setting_selected = (setting_selected + 1) % SETTING_COUNT;
-                render_current();
-            } else if (event == BUTTON_EVENT_LONG) {
-                if (setting_editing) setting_editing = false;
-                else if (setting_selected == SETTING_SAVE_EXIT) {
-                    save_and_exit_settings();
-                    break;
-                } else setting_editing = true;
-                render_current();
-            } else if (event == BUTTON_EVENT_DOUBLE) {
-                save_and_exit_settings();
-            }
-            break;
-        case AppId::GALLERY:
-            if (event == BUTTON_EVENT_SHORT) gallery_next();
-            else if (event == BUTTON_EVENT_LONG) gallery_rescan();
-            else if (event == BUTTON_EVENT_DOUBLE) go_home();
-            break;
-        case AppId::NAS:
-            if (event == BUTTON_EVENT_DOUBLE) go_home();
-            break;
-        case AppId::CAMERA:
-            if (event == BUTTON_EVENT_DOUBLE) go_home();
-            break;
+    current_module().button(event);
+}
+
+void button_clock_module(button_event_t event) {
+    // Foreground clock interaction requests fresh time/weather rather than
+    // waiting for the normal 30-minute cadence.
+    request_clock_wifi_refresh(now_ms());
+    if (event == BUTTON_EVENT_SHORT) {
+        app_shell.show_or_select_next(now_ms());
+        render_current();
+    } else if (event == BUTTON_EVENT_LONG) {
+        enter_selected_app();
+    } else if (event == BUTTON_EVENT_DOUBLE) {
+        app_shell.hide_launcher();
+        render_current();
     }
 }
 
+void button_bms_module(button_event_t event) {
+    if (event == BUTTON_EVENT_SHORT) {
+        bms_page = (bms_page + 1) % 4;
+        render_current();
+    } else if (event == BUTTON_EVENT_DOUBLE) {
+        go_home();
+    }
+}
+
+void button_settings_module(button_event_t event) {
+    if (event == BUTTON_EVENT_SHORT) {
+        if (setting_editing) modify_selected_setting();
+        else setting_selected = (setting_selected + 1) % SETTING_COUNT;
+        render_current();
+    } else if (event == BUTTON_EVENT_LONG) {
+        if (setting_editing) setting_editing = false;
+        else if (setting_selected == SETTING_SAVE_EXIT) {
+            save_and_exit_settings();
+            return;
+        } else setting_editing = true;
+        render_current();
+    } else if (event == BUTTON_EVENT_DOUBLE) {
+        save_and_exit_settings();
+    }
+}
+
+void button_gallery_module(button_event_t event) {
+    if (event == BUTTON_EVENT_SHORT) gallery_next();
+    else if (event == BUTTON_EVENT_LONG) gallery_rescan();
+    else if (event == BUTTON_EVENT_DOUBLE) go_home();
+}
+
+void button_nas_module(button_event_t event) {
+    if (event == BUTTON_EVENT_SHORT) {
+        nas_page = (nas_page + 1) % 3;
+        render_current();
+    } else if (event == BUTTON_EVENT_DOUBLE) {
+        go_home();
+    }
+}
+
+void button_camera_module(button_event_t event) {
+    if (event == BUTTON_EVENT_DOUBLE) go_home();
+}
+
 void update_bms_requests(uint32_t current_ms) {
-    if (!bms_app_active()) return;
     if (!snapshot.ble_connected) {
         bms_info_request_sent = false;
         bms_status_request_sent = false;
@@ -528,6 +632,66 @@ void update_bms_requests(uint32_t current_ms) {
                current_ms - last_bms_request_ms >= 10000) {
         bms_status_request_sent = false;
     }
+}
+
+void render_or_publish(uint32_t current_ms, bool refresh_due) {
+    if (refresh_due) render_current();
+    else if (current_ms - last_publish_ms >= 250) publish_snapshot();
+}
+
+void update_clock_module(uint32_t current_ms) {
+    if (app_shell.update(current_ms)) {
+        render_current();
+        return;
+    }
+    const bool refresh_due = last_rendered_status_revision != ui_status_revision ||
+                             last_rendered_weather_revision != snapshot.weather_revision ||
+                             current_ms - last_render_ms >= 1000;
+    render_or_publish(current_ms, refresh_due);
+}
+
+void update_bms_module(uint32_t current_ms) {
+    update_bms_requests(current_ms);
+    const bool status_changed = last_rendered_status_revision != ui_status_revision;
+    const bool bms_changed = last_rendered_bms_revision != snapshot.bms_revision;
+    const bool gps_changed = last_rendered_gps_revision != snapshot.gps_revision;
+    const uint32_t gps_frame_ms = std::max<uint32_t>(
+        100, 1000U / std::max<uint8_t>(snapshot.settings.gps_update_hz, 1));
+    bool refresh_due = false;
+    const AppPage page = bms_page_id();
+    if (page == AppPage::INSTRUMENT) {
+        refresh_due = status_changed || bms_changed ||
+                      (gps_changed && current_ms - last_render_ms >= gps_frame_ms);
+    } else if (page == AppPage::GPS) {
+        refresh_due = status_changed ||
+                      (gps_changed && current_ms - last_render_ms >= gps_frame_ms);
+    } else {
+        refresh_due = status_changed || bms_changed;
+    }
+    render_or_publish(current_ms, refresh_due);
+}
+
+void update_settings_module(uint32_t current_ms) {
+    render_or_publish(current_ms,
+                      last_rendered_status_revision != ui_status_revision);
+}
+
+void update_gallery_module(uint32_t current_ms) {
+    gallery_update(current_ms);
+    if (current_ms - last_publish_ms >= 250) publish_snapshot();
+}
+
+void update_nas_module(uint32_t current_ms) {
+    // The collector emits a frame every second. Keep the page cadence
+    // independent of rounded-value changes so it never appears stalled.
+    const bool refresh_due = last_rendered_status_revision != ui_status_revision ||
+                             last_rendered_nas_revision != snapshot.nas_revision ||
+                             current_ms - last_render_ms >= 1000;
+    render_or_publish(current_ms, refresh_due);
+}
+
+void update_camera_module(uint32_t current_ms) {
+    if (current_ms - last_publish_ms >= 250) publish_snapshot();
 }
 }
 
@@ -554,7 +718,7 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(weather_init(snapshot.settings));
     ESP_ERROR_CHECK(nas_monitor_init(snapshot.settings));
 
-    app_shell.begin();
+    app_shell.begin(kAppDescriptors.data(), kAppDescriptors.size());
     last_activity_ms = now_ms();
     boot_location_acquired = snapshot.settings.location_valid;
     render_current();
@@ -636,62 +800,8 @@ extern "C" void app_main() {
             update_gps_lifecycle();
         }
 
-        update_bms_requests(current_ms);
         update_wireless_lifecycle(current_ms);
-        bool rendered = false;
-        if (app_shell.current() == AppId::CLOCK && app_shell.update(current_ms)) {
-            render_current();
-            rendered = true;
-        }
-        if (app_shell.current() == AppId::GALLERY) {
-            gallery_update(current_ms);
-            if (current_ms - last_publish_ms >= 250) publish_snapshot();
-        } else {
-            bool refresh_due = false;
-            const bool status_changed = last_rendered_status_revision != ui_status_revision;
-            const bool bms_changed = last_rendered_bms_revision != snapshot.bms_revision;
-            const bool gps_changed = last_rendered_gps_revision != snapshot.gps_revision;
-            const bool weather_changed =
-                last_rendered_weather_revision != snapshot.weather_revision;
-            const bool nas_changed = last_rendered_nas_revision != snapshot.nas_revision;
-            const uint32_t gps_frame_ms = std::max<uint32_t>(
-                100, 1000U / std::max<uint8_t>(snapshot.settings.gps_update_hz, 1));
-            switch (snapshot.page) {
-                case AppPage::CLOCK:
-                    refresh_due = status_changed || weather_changed ||
-                                  current_ms - last_render_ms >= 1000;
-                    break;
-                case AppPage::INSTRUMENT:
-                    refresh_due = status_changed || bms_changed ||
-                                  (gps_changed && current_ms - last_render_ms >= gps_frame_ms);
-                    break;
-                case AppPage::BMS:
-                case AppPage::CELLS:
-                    refresh_due = status_changed || bms_changed;
-                    break;
-                case AppPage::GPS:
-                    refresh_due = status_changed ||
-                                  (gps_changed && current_ms - last_render_ms >= gps_frame_ms);
-                    break;
-                case AppPage::NAS:
-                    // The collector emits a frame every second.  Keep the
-                    // page cadence independent of whether rounded values
-                    // changed, so the monitor never appears stalled.
-                    refresh_due = status_changed || nas_changed ||
-                                  current_ms - last_render_ms >= 1000;
-                    break;
-                case AppPage::SETTINGS:
-                    refresh_due = status_changed;
-                    break;
-                case AppPage::GALLERY:
-                    break;
-                case AppPage::CAMERA:
-                    // The camera task owns the panel while LVGL is paused.
-                    break;
-            }
-            if (!rendered && refresh_due) render_current();
-            else if (current_ms - last_publish_ms >= 250) publish_snapshot();
-        }
+        current_module().update(current_ms);
 
         if (snapshot.settings.sleep_sec &&
             current_ms - last_activity_ms >= snapshot.settings.sleep_sec * 1000ULL) {
