@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -99,7 +100,7 @@ void close_uart_and_finish() {
     gpio_set_level(BOARD_GPS_EN, !BOARD_GPS_EN_ACTIVE_LEVEL);
     task_handle = nullptr;
     xSemaphoreGive(stopped_signal);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 bool parse_coordinate(const char* text, char hemisphere, bool latitude, double& output) {
@@ -361,7 +362,9 @@ esp_err_t gps_start() {
     xSemaphoreTake(stopped_signal, 0);
     gpio_set_level(BOARD_GPS_EN, BOARD_GPS_EN_ACTIVE_LEVEL);
     vTaskDelay(pdMS_TO_TICKS(250));
-    if (xTaskCreate(gps_task, "gps", 6144, nullptr, 8, &task_handle) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(
+            gps_task, "gps", 6144, nullptr, 8, &task_handle, tskNO_AFFINITY,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         running = false;
         gpio_set_level(BOARD_GPS_EN, !BOARD_GPS_EN_ACTIVE_LEVEL);
         return ESP_ERR_NO_MEM;

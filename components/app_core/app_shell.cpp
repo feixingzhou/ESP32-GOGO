@@ -6,6 +6,7 @@ constexpr AppDescriptor kApps[] = {
     {AppId::SETTINGS, "设置", true},
     {AppId::GALLERY, "相册", true},
     {AppId::NAS, "NAS", true},
+    {AppId::CAMERA, "相机", true},
 };
 }
 

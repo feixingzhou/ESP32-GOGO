@@ -3,8 +3,18 @@
 #include "app_types.h"
 #include "esp_err.h"
 
+enum class NetworkStaPowerSave : uint8_t {
+    NONE,
+    MIN_MODEM,
+    MAX_MODEM,
+};
+
 esp_err_t network_init(const Settings& settings);
+// Applies user-owned configuration (saved profiles and the AP master switch).
+// The active application controls STA runtime separately through
+// network_set_sta_active(), so updating profiles never has to restart the AP.
 esp_err_t network_apply(const Settings& settings);
+esp_err_t network_set_sta_active(bool active, NetworkStaPowerSave power_save);
 void network_stop();
 bool network_sta_connected();
 bool network_sta_dns_ready();

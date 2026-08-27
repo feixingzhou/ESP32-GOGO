@@ -24,7 +24,9 @@ struct Settings {
     uint8_t wifi_profile_count = 0;
     uint8_t wifi_last_success_index = 0;
     bool wifi_enabled = true;
-    bool wifi_ap_enabled = false;
+    // A fresh device exposes its configuration AP. Once saved, AP lifetime is
+    // controlled exclusively by this user setting and never by app changes.
+    bool wifi_ap_enabled = true;
     uint16_t slideshow_sec = 10;
     bool location_valid = false;
     double latitude = 0.0;
@@ -48,6 +50,12 @@ struct Settings {
     char nas_url[160] = {};
     char nas_username[32] = {};
     char nas_password[64] = {};
+    bool camera_enabled = true;
+    // 0: 240 x 240; 1: 160 x 120. RGB565 avoids a JPEG decoder and keeps
+    // preview latency low on the 240 x 320 display.
+    uint8_t camera_resolution = 0;
+    bool camera_mirror = false;
+    bool camera_flip = false;
 };
 
 struct BmsData {
@@ -128,6 +136,7 @@ enum class AppPage : uint8_t {
     CELLS,
     GPS,
     NAS,
+    CAMERA,
     SETTINGS,
     GALLERY,
 };

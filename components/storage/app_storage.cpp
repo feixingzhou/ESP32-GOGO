@@ -14,7 +14,7 @@ namespace {
 constexpr const char* TAG = "storage";
 constexpr const char* kNamespace = "bmsmon";
 constexpr const char* kMountPath = "/littlefs";
-constexpr uint16_t kSettingsVersion = 6;
+constexpr uint16_t kSettingsVersion = 7;
 bool mounted;
 
 template <size_t N>
@@ -160,6 +160,12 @@ esp_err_t app_storage_load(Settings& value) {
         get_string(handle, "nasUser", loaded.nas_username);
         get_string(handle, "nasPass", loaded.nas_password);
     }
+    if (version >= 7) {
+        if (nvs_get_i8(handle, "camOn", &i8) == ESP_OK) loaded.camera_enabled = i8 != 0;
+        if (nvs_get_u8(handle, "camRes", &u8) == ESP_OK) loaded.camera_resolution = u8 == 1 ? 1 : 0;
+        if (nvs_get_i8(handle, "camMir", &i8) == ESP_OK) loaded.camera_mirror = i8 != 0;
+        if (nvs_get_i8(handle, "camFlip", &i8) == ESP_OK) loaded.camera_flip = i8 != 0;
+    }
     if (version < kSettingsVersion) {
         ESP_LOGI(TAG, "migrating legacy bmsmon settings to v%u", kSettingsVersion);
         nvs_close(handle);
@@ -240,6 +246,10 @@ esp_err_t app_storage_save(const Settings& value) {
     SAVE(set_string(handle, "nasUrl", value.nas_url));
     SAVE(set_string(handle, "nasUser", value.nas_username));
     SAVE(set_string(handle, "nasPass", value.nas_password));
+    SAVE(nvs_set_i8(handle, "camOn", value.camera_enabled));
+    SAVE(nvs_set_u8(handle, "camRes", value.camera_resolution == 1 ? 1 : 0));
+    SAVE(nvs_set_i8(handle, "camMir", value.camera_mirror));
+    SAVE(nvs_set_i8(handle, "camFlip", value.camera_flip));
     SAVE(nvs_set_u16(handle, "cfgVer", kSettingsVersion));
     if (result == ESP_OK) result = nvs_commit(handle);
 #undef SAVE

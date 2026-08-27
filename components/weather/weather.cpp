@@ -11,6 +11,7 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "network.h"
@@ -132,7 +133,7 @@ void weather_task(void*) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60000));
     }
     task_handle = nullptr;
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 }
 
@@ -163,7 +164,11 @@ esp_err_t weather_init(const Settings& settings) {
     }
     running = true;
     refresh_requested = true;
-    return xTaskCreate(weather_task, "weather", 8192, nullptr, 5, &task_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    return xTaskCreatePinnedToCoreWithCaps(
+               weather_task, "weather", 8192, nullptr, 5, &task_handle,
+               tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS
+               ? ESP_OK
+               : ESP_ERR_NO_MEM;
 }
 
 void weather_set_location(double lat, double lon, const char* place) {

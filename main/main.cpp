@@ -14,6 +14,7 @@
 #include "board_config.h"
 #include "board_power.h"
 #include "button.h"
+#include "camera_app.h"
 #include "display.h"
 #include "esp_check.h"
 #include "esp_log.h"
@@ -114,6 +115,9 @@ void sync_navigation_snapshot() {
         case AppId::NAS:
             snapshot.page = AppPage::NAS;
             break;
+        case AppId::CAMERA:
+            snapshot.page = AppPage::CAMERA;
+            break;
     }
 }
 
@@ -125,7 +129,8 @@ void publish_snapshot() {
 
 void render_current() {
     publish_snapshot();
-    const bool rendered = app_shell.current() == AppId::GALLERY || app_ui_render(snapshot);
+    const bool rendered = app_shell.current() == AppId::GALLERY ||
+                          app_shell.current() == AppId::CAMERA || app_ui_render(snapshot);
     if (!rendered) return;
     last_render_ms = now_ms();
     last_rendered_bms_revision = snapshot.bms_revision;
@@ -136,26 +141,27 @@ void render_current() {
 }
 
 void update_gps_lifecycle() {
-    if (bms_app_active()) gps_start();
-    else gps_stop();
-}
-
-Settings ap_only_settings() {
-    Settings settings = snapshot.settings;
-    settings.wifi_enabled = false;
-    return settings;
-}
-
-void start_ap_only() {
-    const esp_err_t result = network_apply(ap_only_settings());
+    const esp_err_t result = bms_app_active() ? gps_start() : (gps_stop(), ESP_OK);
     if (result != ESP_OK) {
-        ESP_LOGW(TAG, "start persistent AP: %s", esp_err_to_name(result));
-        return;
+        ESP_LOGW(TAG, "update GPS lifecycle: %s", esp_err_to_name(result));
     }
-    const esp_err_t server_result = web_server_start();
-    if (server_result != ESP_OK) {
-        ESP_LOGW(TAG, "start persistent AP web server: %s",
-                 esp_err_to_name(server_result));
+}
+
+NetworkStaPowerSave active_sta_power_save() {
+    return app_shell.current() == AppId::NAS ? NetworkStaPowerSave::NONE
+                                             : NetworkStaPowerSave::MIN_MODEM;
+}
+
+void sync_web_server() {
+    const bool sta_available = wifi_session_active && snapshot.settings.wifi_enabled &&
+                               snapshot.settings.wifi_profile_count > 0;
+    if (snapshot.settings.wifi_ap_enabled || sta_available) {
+        const esp_err_t result = web_server_start();
+        if (result != ESP_OK) {
+            ESP_LOGW(TAG, "start web server: %s", esp_err_to_name(result));
+        }
+    } else {
+        web_server_stop();
     }
 }
 
@@ -164,11 +170,13 @@ void stop_wifi_session() {
     wifi_session_active = false;
     wifi_session_saw_connection = false;
     wifi_was_connected = false;
-    if (snapshot.settings.wifi_ap_enabled) start_ap_only();
-    else {
-        web_server_stop();
-        network_stop();
+    const esp_err_t result = network_set_sta_active(
+        false, NetworkStaPowerSave::MIN_MODEM);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "stop STA session: %s", esp_err_to_name(result));
     }
+    // AP lifetime is user-owned and is intentionally untouched here.
+    sync_web_server();
     ++ui_status_revision;
 }
 
@@ -180,19 +188,15 @@ void request_clock_wifi_refresh(uint32_t current_ms) {
     wifi_session_saw_connection = false;
     wifi_session_active = true;
     weather_request_refresh();
-    const esp_err_t result = network_apply(snapshot.settings);
+    const esp_err_t result = network_set_sta_active(
+        true, NetworkStaPowerSave::MIN_MODEM);
     if (result != ESP_OK) {
         ESP_LOGW(TAG, "start clock Wi-Fi session: %s", esp_err_to_name(result));
         wifi_session_active = false;
         next_clock_wifi_refresh_ms = current_ms + kClockWifiRefreshMs;
         return;
     }
-    if (snapshot.settings.wifi_enabled || snapshot.settings.wifi_ap_enabled) {
-        const esp_err_t server_result = web_server_start();
-        if (server_result != ESP_OK) {
-            ESP_LOGW(TAG, "start web server: %s", esp_err_to_name(server_result));
-        }
-    }
+    sync_web_server();
     ESP_LOGI(TAG, "clock Wi-Fi refresh window started");
     ++ui_status_revision;
 }
@@ -201,7 +205,13 @@ void update_wireless_lifecycle(uint32_t current_ms) {
     if (app_shell.current() == AppId::NAS) {
         if (!wifi_session_active && snapshot.settings.wifi_enabled) {
             wifi_session_active = true;
-            network_apply(snapshot.settings);
+            const esp_err_t result = network_set_sta_active(
+                true, NetworkStaPowerSave::NONE);
+            if (result != ESP_OK) {
+                wifi_session_active = false;
+                ESP_LOGW(TAG, "start NAS STA session: %s", esp_err_to_name(result));
+            }
+            sync_web_server();
         }
         nas_monitor_set_active(true);
         return;
@@ -269,7 +279,15 @@ void stop_bms_app() {
 void go_home() {
     const AppId previous = app_shell.current();
     if (previous == AppId::GALLERY) gallery_exit();
+    if (previous == AppId::CAMERA) camera_app_stop();
     app_shell.go_home();
+    if (previous == AppId::NAS) {
+        // Keep the existing STA association and only change its policy from
+        // NAS (no power save) to the clock refresh window (minimum modem PS).
+        wifi_session_active = false;
+        wifi_session_saw_connection = false;
+        wifi_was_connected = false;
+    }
     if (previous == AppId::BMS) stop_bms_app();
     else update_gps_lifecycle();
     request_clock_wifi_refresh(now_ms());
@@ -304,14 +322,31 @@ void enter_gallery() {
 }
 
 void enter_nas() {
-    stop_wifi_session();
     app_shell.enter(AppId::NAS);
     if (snapshot.settings.wifi_enabled) {
         wifi_session_active = true;
-        network_apply(snapshot.settings);
+        const esp_err_t result = network_set_sta_active(
+            true, NetworkStaPowerSave::NONE);
+        if (result != ESP_OK) {
+            wifi_session_active = false;
+            ESP_LOGW(TAG, "start NAS STA session: %s", esp_err_to_name(result));
+        }
     }
+    sync_web_server();
     nas_monitor_set_active(true);
     render_current();
+}
+
+void enter_camera() {
+    stop_wifi_session();
+    const esp_err_t result = camera_app_start(snapshot.settings);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "start camera: %s", esp_err_to_name(result));
+        app_ui_show_message("相机不可用", "请检查相机模块与网页设置");
+        return;
+    }
+    app_shell.enter(AppId::CAMERA);
+    publish_snapshot();
 }
 
 void enter_selected_app() {
@@ -325,25 +360,23 @@ void enter_selected_app() {
         case AppId::SETTINGS: enter_settings(); break;
         case AppId::GALLERY: enter_gallery(); break;
         case AppId::NAS: enter_nas(); break;
+        case AppId::CAMERA: enter_camera(); break;
         case AppId::CLOCK: break;
     }
 }
 
 void apply_network_settings() {
-    const Settings settings = wifi_session_active ? snapshot.settings : ap_only_settings();
-    const esp_err_t result = network_apply(settings);
+    const esp_err_t result = network_apply(snapshot.settings);
     if (result != ESP_OK) {
         ESP_LOGW(TAG, "apply network settings: %s", esp_err_to_name(result));
         return;
     }
-    if (settings.wifi_enabled || settings.wifi_ap_enabled) {
-        const esp_err_t server_result = web_server_start();
-        if (server_result != ESP_OK) {
-            ESP_LOGW(TAG, "start web server: %s", esp_err_to_name(server_result));
-        }
-    } else {
-        web_server_stop();
+    const esp_err_t sta_result = network_set_sta_active(
+        wifi_session_active, active_sta_power_save());
+    if (sta_result != ESP_OK) {
+        ESP_LOGW(TAG, "apply STA runtime policy: %s", esp_err_to_name(sta_result));
     }
+    sync_web_server();
 }
 
 void modify_selected_setting() {
@@ -395,6 +428,7 @@ void save_and_exit_settings() {
 void enter_sleep() {
     if (app_shell.current() == AppId::SETTINGS) app_storage_save(snapshot.settings);
     if (app_shell.current() == AppId::GALLERY) gallery_exit();
+    if (app_shell.current() == AppId::CAMERA) camera_app_stop();
     app_ui_show_message("正在休眠", "松开按键后进入低功耗模式");
     if (board_power_wait_for_button_release(2000) != ESP_OK) {
         ESP_LOGW(TAG, "sleep cancelled because wake input is still active");
@@ -468,6 +502,9 @@ void handle_button(button_event_t event) {
         case AppId::NAS:
             if (event == BUTTON_EVENT_DOUBLE) go_home();
             break;
+        case AppId::CAMERA:
+            if (event == BUTTON_EVENT_DOUBLE) go_home();
+            break;
     }
 }
 
@@ -506,6 +543,7 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(display_set_rotation_180(snapshot.settings.display_rotation_180));
     ESP_ERROR_CHECK(app_ui_init());
     ESP_ERROR_CHECK(display_set_brightness(snapshot.settings.brightness));
+    ESP_ERROR_CHECK(camera_app_init(snapshot.settings));
     ESP_ERROR_CHECK(button_init());
     ESP_ERROR_CHECK(gps_init(snapshot.settings.gps_update_hz));
     ESP_ERROR_CHECK(bms_ble_init(snapshot.settings.bms_name));
@@ -539,6 +577,7 @@ extern "C" void app_main() {
         if (app_settings_take_pending(pending, network_settings_changed)) {
             snapshot.settings = pending;
             nas_monitor_set_settings(snapshot.settings);
+            camera_app_set_settings(snapshot.settings);
             display_set_brightness(snapshot.settings.brightness);
             display_set_rotation_180(snapshot.settings.display_rotation_180);
             gps_set_update_rate(snapshot.settings.gps_update_hz);
@@ -645,6 +684,9 @@ extern "C" void app_main() {
                     refresh_due = status_changed;
                     break;
                 case AppPage::GALLERY:
+                    break;
+                case AppPage::CAMERA:
+                    // The camera task owns the panel while LVGL is paused.
                     break;
             }
             if (!rendered && refresh_due) render_current();

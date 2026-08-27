@@ -97,6 +97,10 @@ esp_err_t display_init(void) {
             .sio_mode = 0,
             .lsb_first = 0,
             .cs_high_active = 0,
+            // ESP32-S3 can feed SPI2 DMA directly from aligned OPI PSRAM.
+            // This is required for full-frame camera transfers; otherwise
+            // the driver allocates an internal bounce buffer for every chunk.
+            .psram_dma_direct = 1,
         },
     };
     ESP_RETURN_ON_ERROR(
@@ -153,7 +157,9 @@ esp_err_t display_init(void) {
         .color_format = LV_COLOR_FORMAT_RGB565,
         .flags = {
             .buff_dma = true,
-            .buff_spiram = false,
+            // ESP32-S3 can DMA directly from OPI PSRAM. Keep both 32-line
+            // draw buffers out of scarce internal SRAM without a bounce copy.
+            .buff_spiram = true,
             .sw_rotate = false,
             .swap_bytes = true,
             .full_refresh = false,
@@ -206,8 +212,13 @@ esp_err_t display_draw_rgb565(int x, int y, int width, int height,
         return ESP_ERR_INVALID_ARG;
     }
     if (!swap_bytes) {
-        return esp_lcd_panel_draw_bitmap(panel_handle, x, y, x + width,
-                                         y + height, pixels);
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(
+                                panel_handle, x, y, x + width, y + height,
+                                pixels),
+                            TAG, "draw bitmap");
+        // SPI color transfers are asynchronous. A parameter transaction with
+        // no payload drains the queue before the camera reuses its frame.
+        return esp_lcd_panel_io_tx_param(io_handle, -1, NULL, 0);
     }
 
     uint16_t* row = heap_caps_malloc(width * sizeof(uint16_t),
@@ -221,6 +232,9 @@ esp_err_t display_draw_rgb565(int x, int y, int width, int height,
         }
         result = esp_lcd_panel_draw_bitmap(panel_handle, x, y + line,
                                            x + width, y + line + 1, row);
+    }
+    if (result == ESP_OK) {
+        result = esp_lcd_panel_io_tx_param(io_handle, -1, NULL, 0);
     }
     free(row);
     return result;

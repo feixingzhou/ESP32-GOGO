@@ -26,12 +26,17 @@ namespace {
 constexpr const char* TAG = "network";
 constexpr const char* kApSsidPrefix = "ESP-GOGO";
 constexpr const char* kApPassword = "12345678";
+constexpr const char* kWifiCountryCode = "CN";
 esp_netif_t* sta_netif;
 esp_netif_t* ap_netif;
 std::atomic_bool initialized;
+std::atomic_bool wifi_started;
 std::atomic_bool sta_connected;
 std::atomic_bool ap_running;
 std::atomic_bool sta_enabled;
+std::atomic_bool sta_requested;
+std::atomic_bool sta_user_enabled;
+std::atomic_bool ap_user_enabled;
 std::atomic_bool sta_ipv6_ready;
 std::atomic_bool failover_scan_pending;
 std::atomic_uint32_t reconnect_delay_ms{1000};
@@ -46,6 +51,30 @@ char sta_ip[16] = "0.0.0.0";
 char sta_ipv6[46] = "::";
 char ap_ip[16] = "0.0.0.0";
 char sta_ssid[33] = "";
+
+wifi_ps_type_t wifi_power_save(NetworkStaPowerSave value) {
+    switch (value) {
+        case NetworkStaPowerSave::NONE: return WIFI_PS_NONE;
+        case NetworkStaPowerSave::MAX_MODEM: return WIFI_PS_MAX_MODEM;
+        case NetworkStaPowerSave::MIN_MODEM: return WIFI_PS_MIN_MODEM;
+    }
+    return WIFI_PS_MIN_MODEM;
+}
+
+void clear_sta_status() {
+    sta_connected = false;
+    sta_ipv6_ready = false;
+    std::strcpy(sta_ip, "0.0.0.0");
+    std::strcpy(sta_ipv6, "::");
+    sta_ssid[0] = '\0';
+}
+
+void log_internal_heap(const char* reason) {
+    ESP_LOGI(TAG, "%s; internal heap free=%u largest=%u minimum=%u", reason,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)));
+}
 
 void make_ap_ssid(char (&ssid)[33]) {
     uint8_t mac[6] = {};
@@ -209,10 +238,7 @@ void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
         }
     }
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        sta_connected = false;
-        sta_ipv6_ready = false;
-        std::strcpy(sta_ip, "0.0.0.0");
-        std::strcpy(sta_ipv6, "::");
+        clear_sta_status();
         schedule_reconnect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const auto* event = static_cast<ip_event_got_ip_t*>(data);
@@ -238,6 +264,109 @@ void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
         std::strcpy(ap_ip, "0.0.0.0");
     }
 }
+
+esp_err_t configure_ap() {
+    wifi_config_t config = {};
+    char ap_ssid[33] = {};
+    make_ap_ssid(ap_ssid);
+    strlcpy(reinterpret_cast<char*>(config.ap.ssid), ap_ssid,
+            sizeof(config.ap.ssid));
+    strlcpy(reinterpret_cast<char*>(config.ap.password), kApPassword,
+            sizeof(config.ap.password));
+    config.ap.ssid_len = std::strlen(ap_ssid);
+    config.ap.channel = 1;
+    config.ap.max_connection = 4;
+    config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &config), TAG,
+                        "configure SoftAP");
+    ESP_LOGI(TAG, "SoftAP SSID: %s", ap_ssid);
+    return ESP_OK;
+}
+
+esp_err_t apply_radio_state(bool profiles_changed,
+                            NetworkStaPowerSave power_save) {
+    const bool want_ap = ap_user_enabled.load();
+    const bool want_sta = sta_requested.load() && sta_user_enabled.load() &&
+                          saved_profile_count.load() > 0;
+    const bool started = wifi_started.load();
+    wifi_mode_t current_mode = WIFI_MODE_NULL;
+    if (started) ESP_RETURN_ON_ERROR(esp_wifi_get_mode(&current_mode), TAG,
+                                     "get Wi-Fi mode");
+    const bool had_sta = started &&
+        (current_mode == WIFI_MODE_STA || current_mode == WIFI_MODE_APSTA);
+    const bool had_ap = started &&
+        (current_mode == WIFI_MODE_AP || current_mode == WIFI_MODE_APSTA);
+
+    if (!want_ap && !want_sta) {
+        sta_enabled = false;
+        failover_scan_pending = false;
+        esp_timer_stop(reconnect_timer);
+        clear_sta_status();
+        if (!started) return ESP_OK;
+        const esp_err_t result = esp_wifi_stop();
+        if (result != ESP_OK && result != ESP_ERR_WIFI_NOT_STARTED) return result;
+        wifi_started = false;
+        log_internal_heap("Wi-Fi radio stopped");
+        return ESP_OK;
+    }
+
+    const wifi_mode_t desired_mode = want_ap && want_sta ? WIFI_MODE_APSTA
+        : want_sta ? WIFI_MODE_STA : WIFI_MODE_AP;
+    sta_enabled = want_sta;
+    if (!want_sta) {
+        failover_scan_pending = false;
+        esp_timer_stop(reconnect_timer);
+        clear_sta_status();
+    }
+
+    if (!started) {
+        ESP_RETURN_ON_ERROR(esp_wifi_set_mode(desired_mode), TAG, "set Wi-Fi mode");
+        if (want_ap) ESP_RETURN_ON_ERROR(configure_ap(), TAG, "prepare SoftAP");
+        if (want_sta) {
+            ESP_RETURN_ON_ERROR(configure_profile(last_success_profile.load()), TAG,
+                                "prepare STA profile");
+        }
+        reconnect_delay_ms = 1000;
+        ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start Wi-Fi");
+        wifi_started = true;
+    } else {
+        if (current_mode != desired_mode) {
+            // esp_wifi_set_mode() can add or remove STA while preserving an
+            // already-running AP. Avoid esp_wifi_stop(), which disconnects
+            // every client from the configuration page.
+            ESP_RETURN_ON_ERROR(esp_wifi_set_mode(desired_mode), TAG,
+                                "change Wi-Fi mode");
+        }
+        if (want_ap && !had_ap) {
+            ESP_RETURN_ON_ERROR(configure_ap(), TAG, "enable SoftAP");
+        }
+        if (want_sta && (!had_sta || profiles_changed)) {
+            // Stop any in-flight association before replacing the STA
+            // credentials. esp_wifi_set_config() otherwise returns
+            // ESP_ERR_WIFI_STATE while the driver is still connecting.
+            esp_wifi_disconnect();
+            esp_timer_stop(reconnect_timer);
+            ESP_RETURN_ON_ERROR(configure_profile(last_success_profile.load()), TAG,
+                                "apply STA profile");
+            const esp_err_t connect_result = esp_wifi_connect();
+            if (connect_result != ESP_OK &&
+                connect_result != ESP_ERR_WIFI_CONN) return connect_result;
+        }
+    }
+
+    if (want_sta) {
+        ESP_RETURN_ON_ERROR(esp_wifi_set_ps(wifi_power_save(power_save)), TAG,
+                            "set STA power save");
+    }
+    if (current_mode != desired_mode || profiles_changed || !started) {
+        ESP_LOGI(TAG, "runtime mode=%s, STA power-save=%d",
+                 desired_mode == WIFI_MODE_APSTA ? "APSTA" :
+                 desired_mode == WIFI_MODE_STA ? "STA" : "AP",
+                 want_sta ? static_cast<int>(wifi_power_save(power_save)) : -1);
+        log_internal_heap("Wi-Fi runtime updated");
+    }
+    return ESP_OK;
+}
 }
 
 esp_err_t network_init(const Settings& settings) {
@@ -251,6 +380,10 @@ esp_err_t network_init(const Settings& settings) {
         ap_netif = esp_netif_create_default_wifi_ap();
         wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
         ESP_ERROR_CHECK(esp_wifi_init(&init));
+        // Keep the radio on the Chinese 2.4 GHz channel plan (1-13).  Do not
+        // let an associated AP narrow the scan range while the setup AP is in
+        // use; phones in this region may select channels 12 or 13.
+        ESP_ERROR_CHECK(esp_wifi_set_country_code(kWifiCountryCode, false));
         ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, event_handler, nullptr));
         ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, event_handler, nullptr));
         ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_GOT_IP6, event_handler, nullptr));
@@ -273,70 +406,47 @@ esp_err_t network_init(const Settings& settings) {
 
 esp_err_t network_apply(const Settings& settings) {
     if (!initialized) return ESP_ERR_INVALID_STATE;
-    sta_enabled = false;
-    failover_scan_pending = false;
-    esp_timer_stop(reconnect_timer);
-    const esp_err_t stop_result = esp_wifi_stop();
-    if (stop_result != ESP_OK && stop_result != ESP_ERR_WIFI_NOT_STARTED) {
-        return stop_result;
-    }
-    if (!settings.wifi_enabled && !settings.wifi_ap_enabled) return ESP_OK;
-
-    xSemaphoreTake(profile_lock, portMAX_DELAY);
-    std::fill(std::begin(saved_profiles), std::end(saved_profiles), WifiProfile{});
+    WifiProfile next_profiles[APP_WIFI_PROFILE_COUNT] = {};
     uint8_t profile_count = 0;
     const uint8_t requested_count = std::min<uint8_t>(
         settings.wifi_profile_count,
         static_cast<uint8_t>(APP_WIFI_PROFILE_COUNT));
     for (uint8_t index = 0; index < requested_count; ++index) {
         if (!settings.wifi_profiles[index].ssid[0]) continue;
-        saved_profiles[profile_count++] = settings.wifi_profiles[index];
+        next_profiles[profile_count++] = settings.wifi_profiles[index];
     }
-    saved_profile_count = profile_count;
-    last_success_profile = settings.wifi_last_success_index < profile_count
+    const uint8_t preferred = settings.wifi_last_success_index < profile_count
         ? settings.wifi_last_success_index : 0;
+    xSemaphoreTake(profile_lock, portMAX_DELAY);
+    const bool profiles_changed = profile_count != saved_profile_count.load() ||
+        preferred != last_success_profile.load() ||
+        std::memcmp(saved_profiles, next_profiles, sizeof(saved_profiles)) != 0;
+    std::copy(std::begin(next_profiles), std::end(next_profiles),
+              std::begin(saved_profiles));
+    saved_profile_count = profile_count;
+    last_success_profile = preferred;
     xSemaphoreGive(profile_lock);
 
-    const bool has_sta = settings.wifi_enabled && profile_count > 0;
-    const bool has_ap = settings.wifi_ap_enabled;
-    const wifi_mode_t mode = has_sta && has_ap ? WIFI_MODE_APSTA : has_sta ? WIFI_MODE_STA : WIFI_MODE_AP;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(mode));
-    if (has_sta) {
-        ESP_RETURN_ON_ERROR(configure_profile(last_success_profile.load()), TAG,
-                            "configure STA profile");
-    } else {
-        sta_ssid[0] = '\0';
-    }
-    if (has_ap || !has_sta) {
-        wifi_config_t config = {};
-        char ap_ssid[33] = {};
-        make_ap_ssid(ap_ssid);
-        strlcpy(reinterpret_cast<char*>(config.ap.ssid), ap_ssid,
-                sizeof(config.ap.ssid));
-        strlcpy(reinterpret_cast<char*>(config.ap.password), kApPassword,
-                sizeof(config.ap.password));
-        config.ap.ssid_len = std::strlen(ap_ssid);
-        config.ap.channel = 1;
-        config.ap.max_connection = 4;
-        config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
-        ESP_LOGI(TAG, "SoftAP SSID: %s", ap_ssid);
-    }
-    sta_enabled = has_sta;
-    reconnect_delay_ms = 1000;
-    ESP_ERROR_CHECK(esp_wifi_start());
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-    return ESP_OK;
+    sta_user_enabled = settings.wifi_enabled;
+    ap_user_enabled = settings.wifi_ap_enabled;
+    return apply_radio_state(profiles_changed, NetworkStaPowerSave::MIN_MODEM);
+}
+
+esp_err_t network_set_sta_active(bool active, NetworkStaPowerSave power_save) {
+    if (!initialized) return ESP_ERR_INVALID_STATE;
+    sta_requested = active;
+    return apply_radio_state(false, power_save);
 }
 
 void network_stop() {
     if (!initialized) return;
     sta_enabled = false;
+    sta_requested = false;
     failover_scan_pending = false;
     esp_timer_stop(reconnect_timer);
     esp_wifi_stop();
-    sta_connected = false;
-    sta_ipv6_ready = false;
+    wifi_started = false;
+    clear_sta_status();
     ap_running = false;
 }
 

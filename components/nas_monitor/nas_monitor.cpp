@@ -5,9 +5,11 @@
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "network.h"
@@ -82,7 +84,7 @@ void event(void*, esp_event_base_t, int32_t id, void* raw) {
 void drop() { if(client){esp_websocket_client_stop(client);esp_websocket_client_destroy(client);client=nullptr;} }
 void worker(void*) { uint32_t last=0; for(;;){Settings s; xSemaphoreTake(mutex,portMAX_DELAY);s=settings;xSemaphoreGive(mutex); bool wanted=active&&configured(s)&&network_sta_connected()&&network_sta_dns_ready(); if(!wanted){drop();NasState n=nas_monitor_state_copy();n.connected=false;n.configured=configured(s);publish(n);ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(1000));continue;} if(!client){char uri[224];normalize_uri(s.nas_url,uri);esp_websocket_client_config_t c={};c.uri=uri;c.username=s.nas_username;c.password=s.nas_password;c.crt_bundle_attach=esp_crt_bundle_attach;c.ping_interval_sec=60;c.network_timeout_ms=12000;c.reconnect_timeout_ms=10000;client=esp_websocket_client_init(&c);if(client){esp_websocket_register_events(client,WEBSOCKET_EVENT_ANY,event,nullptr);esp_websocket_client_start(client);}} uint32_t now=xTaskGetTickCount()*portTICK_PERIOD_MS;if(client&&esp_websocket_client_is_connected(client)&&now-last>=60000){static constexpr char beat[]="{\"type\":\"heartbeat\"}";esp_websocket_client_send_text(client,beat,sizeof(beat)-1,pdMS_TO_TICKS(1000));last=now;}ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(250));} }
 }
-esp_err_t nas_monitor_init(const Settings& initial){mutex=xSemaphoreCreateMutex();if(!mutex)return ESP_ERR_NO_MEM;settings=initial;state.configured=configured(settings);return xTaskCreate(worker,"nas",6144,nullptr,4,&task_handle)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;}
+esp_err_t nas_monitor_init(const Settings& initial){mutex=xSemaphoreCreateMutex();if(!mutex)return ESP_ERR_NO_MEM;settings=initial;state.configured=configured(settings);return xTaskCreateWithCaps(worker,"nas",6144,nullptr,4,&task_handle,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;}
 void nas_monitor_set_settings(const Settings& s){xSemaphoreTake(mutex,portMAX_DELAY);settings=s;xSemaphoreGive(mutex);if(task_handle)xTaskNotifyGive(task_handle);}
 void nas_monitor_set_active(bool value){active=value;if(task_handle)xTaskNotifyGive(task_handle);}
 NasState nas_monitor_state_copy(){NasState c;if(!mutex)return c;xSemaphoreTake(mutex,portMAX_DELAY);c=state;xSemaphoreGive(mutex);return c;}

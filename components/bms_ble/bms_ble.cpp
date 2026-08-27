@@ -5,7 +5,9 @@
 #include <cstring>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -291,7 +293,9 @@ esp_err_t bms_ble_init(const char* prefix) {
     if (!data_mutex) return ESP_ERR_NO_MEM;
     notification_queue = xQueueCreate(kNotificationQueueDepth, sizeof(NotificationChunk));
     if (!notification_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(notification_parser_task, "jk_parser", 4096, nullptr, 7, nullptr) != pdPASS)
+    if (xTaskCreateWithCaps(notification_parser_task, "jk_parser", 4096,
+                            nullptr, 7, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
         return ESP_ERR_NO_MEM;
     const int result = nimble_port_init();
     if (result) return ESP_FAIL;

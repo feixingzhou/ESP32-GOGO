@@ -225,7 +225,7 @@ struct HomeUi {
   lv_obj_t* chartTime[5]{};
   lv_obj_t* launcher = nullptr;
   lv_obj_t* launcherName = nullptr;
-  lv_obj_t* launcherDots[4]{};
+  lv_obj_t* launcherDots[5]{};
   uint16_t* mediaPixels = nullptr;
   uint16_t* chartPixels = nullptr;
   uint8_t mediaCode = 0xFF;
@@ -1098,8 +1098,8 @@ void createHome() {
   lv_obj_set_style_bg_color(home.launcher, C_CARD_ALT, 0);
   home.launcherName = createLabel(home.launcher, &lv_font_jkbms_12,
                                   C_WHITE, 12, 15, 176, LV_TEXT_ALIGN_CENTER);
-  for (uint8_t i = 0; i < 4; ++i) {
-    home.launcherDots[i] = iconPart(home.launcher, 76 + i * 16, 49, 5, 3, C_FAINT, 2);
+  for (uint8_t i = 0; i < 5; ++i) {
+    home.launcherDots[i] = iconPart(home.launcher, 68 + i * 16, 49, 5, 3, C_FAINT, 2);
   }
 }
 
@@ -1820,7 +1820,7 @@ void lvglUiShowClock(const ClockView& view) {
     animateY(home.launcher, view.launcherVisible ? 238 : 320);
   }
   lv_label_set_text(home.launcherName, view.selectedAppName ? view.selectedAppName : "");
-  for (uint8_t i = 0; i < 4; ++i) {
+  for (uint8_t i = 0; i < 5; ++i) {
     const bool enabled = i < view.enabledAppCount;
     lv_obj_set_style_bg_color(home.launcherDots[i],
         enabled && i == view.selectedAppIndex ? C_GREEN : C_FAINT, 0);
@@ -2582,6 +2582,9 @@ bool app_ui_render(const AppSnapshot& snapshot) {
       renderNas(snapshot.nas, snapshot.wifi_connected, snapshot.nas_revision);
       break;
     }
+    case AppPage::CAMERA:
+      // Camera preview writes RGB565 frames directly while LVGL is paused.
+      break;
   }
   lvgl_port_unlock();
   lvgl_port_task_wake(LVGL_PORT_EVENT_USER, nullptr);

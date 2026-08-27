@@ -6,3 +6,4 @@ dependencies:
   joltwallet/littlefs: "^1.22.3"
   espressif/cjson: "*"
   espressif/esp_websocket_client: "^1.4.0"
+  espressif/esp32-camera: "^2.0.0"

@@ -9,6 +9,7 @@ enum class AppId : uint8_t {
     SETTINGS,
     GALLERY,
     NAS,
+    CAMERA,
 };
 
 struct AppDescriptor {

@@ -23,6 +23,9 @@
 
 namespace {
 constexpr const char* TAG = "web";
+constexpr uint16_t kMaxScanNetworks = 32;
+constexpr uint32_t kScanChannelTimeMs = 40;
+constexpr uint8_t kScanHomeChannelDwellMs = 30;
 constexpr size_t kMaxUploadBytes = 240 * 320 * sizeof(uint16_t) + 12;
 httpd_handle_t server;
 
@@ -63,10 +66,47 @@ bool request_name(httpd_req_t* request, const char* key, char* value, size_t val
            httpd_query_key_value(query, key, value, value_size) == ESP_OK && safe_name(value);
 }
 
+int hex_value(char character) {
+    if (character >= '0' && character <= '9') return character - '0';
+    if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+    if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+    return -1;
+}
+
+bool url_decode(const char* encoded, char* decoded, size_t decoded_size) {
+    if (!encoded || !decoded || decoded_size == 0) return false;
+    size_t written = 0;
+    for (const char* cursor = encoded; *cursor; ++cursor) {
+        char character = *cursor;
+        if (character == '+') {
+            character = ' ';
+        } else if (character == '%') {
+            if (!cursor[1] || !cursor[2]) return false;
+            const int high = hex_value(cursor[1]);
+            const int low = hex_value(cursor[2]);
+            if (high < 0 || low < 0) return false;
+            character = static_cast<char>((high << 4) | low);
+            cursor += 2;
+        }
+        if (written + 1 >= decoded_size) return false;
+        decoded[written++] = character;
+    }
+    decoded[written] = '\0';
+    return true;
+}
+
+bool query_value(const char* query, const char* key, char* value, size_t value_size) {
+    // An SSID is at most 32 bytes over the air, but every UTF-8 byte may be
+    // percent-encoded as three ASCII characters in form data.
+    char encoded[257] = {};
+    return query && httpd_query_key_value(query, key, encoded, sizeof(encoded)) == ESP_OK &&
+           url_decode(encoded, value, value_size);
+}
+
 bool request_value(httpd_req_t* request, const char* key, char* value, size_t value_size) {
-    char query[256] = {};
+    char query[512] = {};
     return httpd_req_get_url_query_str(request, query, sizeof(query)) == ESP_OK &&
-           httpd_query_key_value(query, key, value, value_size) == ESP_OK;
+           query_value(query, key, value, value_size);
 }
 
 bool read_form(httpd_req_t* request, char* form, size_t form_size) {
@@ -83,7 +123,7 @@ bool read_form(httpd_req_t* request, char* form, size_t form_size) {
 }
 
 bool form_value(const char* form, const char* key, char* value, size_t value_size) {
-    return form && httpd_query_key_value(form, key, value, value_size) == ESP_OK;
+    return query_value(form, key, value, value_size);
 }
 
 size_t json_escape(char* output, size_t output_size, const char* input) {
@@ -143,6 +183,9 @@ bool upsert_wifi_profile(Settings& settings, const char* ssid,
             sizeof(settings.wifi_profiles[index].ssid));
     strlcpy(settings.wifi_profiles[index].password, password,
             sizeof(settings.wifi_profiles[index].password));
+    // Saving a network is an explicit request to use it. Make it the next
+    // connection candidate instead of silently reconnecting the old profile.
+    settings.wifi_last_success_index = static_cast<uint8_t>(index);
     return true;
 }
 
@@ -239,7 +282,8 @@ esp_err_t status_handler(httpd_req_t* request) {
         "\"free\":%u,\"wifiEnabled\":%s,\"apEnabled\":%s,"
         "\"bmsName\":\"%s\",\"brightness\":%u,\"rotation180\":%s,"
         "\"sleepSec\":%u,\"gpsHz\":%u,"
-        "\"slideshowSec\":%u,\"nasUrl\":\"%s\",\"nasUser\":\"%s\",\"ble\":%s,"
+        "\"slideshowSec\":%u,\"nasUrl\":\"%s\",\"nasUser\":\"%s\","
+        "\"cameraEnabled\":%s,\"cameraResolution\":%u,\"cameraMirror\":%s,\"cameraFlip\":%s,\"ble\":%s,"
         "\"bms\":{\"valid\":%s,\"voltage\":%.2f,\"current\":%.2f,\"soc\":%u},"
         "\"gps\":{\"valid\":%s,\"speed\":%.1f,\"satellites\":%u,"
         "\"latitude\":%.7f,\"longitude\":%.7f}}",
@@ -251,7 +295,11 @@ esp_err_t status_handler(httpd_req_t* request) {
         state.settings.display_rotation_180 ? "true" : "false",
         static_cast<unsigned>(state.settings.sleep_sec),
         state.settings.gps_update_hz,
-        state.settings.slideshow_sec, escaped_nas_url, escaped_nas_user, state.ble_connected ? "true" : "false",
+        state.settings.slideshow_sec, escaped_nas_url, escaped_nas_user,
+        state.settings.camera_enabled ? "true" : "false",
+        state.settings.camera_resolution,
+        state.settings.camera_mirror ? "true" : "false",
+        state.settings.camera_flip ? "true" : "false", state.ble_connected ? "true" : "false",
         state.bms.valid ? "true" : "false", state.bms.total_voltage,
         state.bms.current, state.bms.soc,
         state.gps.valid ? "true" : "false", state.gps.speed_kmh,
@@ -395,10 +443,11 @@ esp_err_t wifi_scan_handler(httpd_req_t* request) {
         ESP_LOGW(TAG, "Wi-Fi scan mode query failed: %s", esp_err_to_name(mode_result));
         return send_error(request, "503 Service Unavailable", "Wi-Fi 当前不可扫描");
     }
-    // ESP-IDF does not support scanning in AP-only mode. The management AP is
-    // normally AP-only to save power, so temporarily add the unused STA role.
-    const bool restore_ap_mode = previous_mode == WIFI_MODE_AP;
-    if (restore_ap_mode) {
+    // ESP-IDF does not support scanning in AP-only mode. Add the unused STA
+    // role, but keep it afterwards: switching back to AP mode restarts the
+    // setup AP and unnecessarily disconnects the browser that requested this
+    // scan. A later lifecycle transition can remove the unused STA role.
+    if (previous_mode == WIFI_MODE_AP) {
         const esp_err_t apsta_result = esp_wifi_set_mode(WIFI_MODE_APSTA);
         if (apsta_result != ESP_OK) {
             ESP_LOGW(TAG, "Wi-Fi scan enable STA failed: %s", esp_err_to_name(apsta_result));
@@ -407,9 +456,12 @@ esp_err_t wifi_scan_handler(httpd_req_t* request) {
     }
     wifi_scan_config_t config = {};
     config.show_hidden = false;
+    config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    config.scan_time.active.min = kScanChannelTimeMs;
+    config.scan_time.active.max = kScanChannelTimeMs;
+    config.home_chan_dwell_time = kScanHomeChannelDwellMs;
     const esp_err_t result = esp_wifi_scan_start(&config, true);
     if (result != ESP_OK) {
-        if (restore_ap_mode) esp_wifi_set_mode(WIFI_MODE_AP);
         log_scan_heap("failed");
         ESP_LOGW(TAG, "Wi-Fi scan start failed: %s", esp_err_to_name(result));
         return send_error(request, "503 Service Unavailable",
@@ -418,17 +470,16 @@ esp_err_t wifi_scan_handler(httpd_req_t* request) {
     uint16_t count = 0;
     if (esp_wifi_scan_get_ap_num(&count) != ESP_OK) {
         esp_wifi_clear_ap_list();
-        if (restore_ap_mode) esp_wifi_set_mode(WIFI_MODE_AP);
         log_scan_heap("count-failed");
         return send_error(request, "500 Internal Server Error", "无法读取扫描结果");
     }
-    count = std::min<uint16_t>(count, 16);
+    count = std::min<uint16_t>(count, kMaxScanNetworks);
     httpd_resp_set_type(request, "application/json");
     esp_err_t send_result = httpd_resp_sendstr_chunk(request, "{\"networks\":[");
-    char emitted[16][33] = {};
+    char emitted[kMaxScanNetworks][33] = {};
     uint8_t emitted_count = 0;
     for (uint16_t index = 0;
-         send_result == ESP_OK && index < count && emitted_count < 16; ++index) {
+         send_result == ESP_OK && index < count && emitted_count < kMaxScanNetworks; ++index) {
         wifi_ap_record_t record = {};
         if (esp_wifi_scan_get_ap_record(&record) != ESP_OK) break;
         char ssid[33] = {};
@@ -456,12 +507,6 @@ esp_err_t wifi_scan_handler(httpd_req_t* request) {
         if (send_result == ESP_OK) ++emitted_count;
     }
     esp_wifi_clear_ap_list();
-    if (restore_ap_mode) {
-        const esp_err_t restore_result = esp_wifi_set_mode(WIFI_MODE_AP);
-        if (restore_result != ESP_OK) {
-            ESP_LOGW(TAG, "Wi-Fi scan restore AP failed: %s", esp_err_to_name(restore_result));
-        }
-    }
     if (send_result == ESP_OK) {
         send_result = httpd_resp_sendstr_chunk(request, "]}");
     }
@@ -500,6 +545,8 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
                                           sizeof(delete_ssid)) ||
         form_value(has_form ? form : nullptr, "deleteSsid", delete_ssid,
                    sizeof(delete_ssid));
+    const bool has_ap_enabled = value_from_request(has_form ? "apEnabled" : "ap");
+    const bool requested_ap_enabled = has_ap_enabled && std::strcmp(value, "0") != 0;
     bool network_settings_changed = has_delete || has_ssid;
     if (has_delete) {
         if (!remove_wifi_profile(state.settings, delete_ssid)) {
@@ -524,8 +571,8 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
         state.settings.wifi_enabled = std::strcmp(value, "0") != 0;
         network_settings_changed = true;
     }
-    if (value_from_request(has_form ? "apEnabled" : "ap")) {
-        state.settings.wifi_ap_enabled = std::strcmp(value, "0") != 0;
+    if (has_ap_enabled) {
+        state.settings.wifi_ap_enabled = requested_ap_enabled;
         network_settings_changed = true;
     }
     if (value_from_request("bmsName") && value[0]) strlcpy(state.settings.bms_name, value, sizeof(state.settings.bms_name));
@@ -541,16 +588,19 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
     if (value_from_request("nasUrl")) strlcpy(state.settings.nas_url, value, sizeof(state.settings.nas_url));
     if (value_from_request("nasUser")) strlcpy(state.settings.nas_username, value, sizeof(state.settings.nas_username));
     if (value_from_request("nasPass") && value[0]) strlcpy(state.settings.nas_password, value, sizeof(state.settings.nas_password));
+    if (value_from_request("cameraEnabled")) state.settings.camera_enabled = std::strcmp(value, "0") != 0;
+    if (value_from_request("cameraResolution")) state.settings.camera_resolution = std::atoi(value) == 1 ? 1 : 0;
+    if (value_from_request("cameraMirror")) state.settings.camera_mirror = std::strcmp(value, "0") != 0;
+    if (value_from_request("cameraFlip")) state.settings.camera_flip = std::strcmp(value, "0") != 0;
     if (value_from_request("adminPass") && std::strlen(value) >= 4)
         strlcpy(state.settings.wifi_admin_password, value, sizeof(state.settings.wifi_admin_password));
     const esp_err_t result = app_storage_save(state.settings);
     if (result != ESP_OK) return send_error(request, "500 Internal Server Error", "配置保存失败");
-    // Queue configuration only after the response has been accepted by httpd.
-    // Network changes are applied separately, so editing NAS/display settings
-    // never disconnects the configuration page.
-    const esp_err_t response = httpd_resp_sendstr(request, "配置已保存，正在应用");
-    if (response == ESP_OK) app_settings_request_update(state.settings, network_settings_changed);
-    return response;
+    // Commit the runtime copy before sending the response. If a client drops
+    // the TCP socket while it is being sent, the successfully persisted Wi-Fi
+    // profile must still appear in the next status response.
+    app_settings_request_update(state.settings, network_settings_changed);
+    return httpd_resp_sendstr(request, "配置已保存，正在应用");
 }
 }
 
