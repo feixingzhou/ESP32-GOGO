@@ -31,6 +31,7 @@ public:
 
     bool launcher_visible() const { return launcher_visible_; }
     const AppDescriptor& selected() const;
+    const AppDescriptor& enabled_at(uint8_t enabled_index) const;
     uint8_t selected_enabled_index() const;
     uint8_t enabled_count() const;
 

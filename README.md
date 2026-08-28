@@ -14,7 +14,7 @@ ESP32-S3 的便携式信息终端框架，采用原生 ESP-IDF 与 LVGL 构建�
 | 相册 | LittleFS 中的 R565 图片播放 | LittleFS、LVGL |
 | 设置 | 屏幕、Wi-Fi、热点、NAS 与设备参数 | NVS、Web 管理 |
 
-NAS 应用与独立采集端 [ESP32-NAS-Monitor](https://github.com/feixingzhou/ESP32-NAS-Monitor) 配合：开发板进入应用后才建立 WSS 数据流；断开后采集端停止采样。
+NAS 应用与独立采集端 [ESP32-NAS-Monitor](https://github.com/feixingzhou/ESP32-NAS-Monitor) 配合：开发板进入应用后才建立 WSS 数据流；断开后采集端停止采样。NAS 内有三个页面：概览与实时网速、每 3 秒采样的 CPU/内存/温度趋势、以及磁盘容量与剩余空间。进入 NAS 后短按切换页面，双击返回主页。
 
 ## 框架结构
 
@@ -110,6 +110,7 @@ idf.py -p COMx flash monitor
 - 仪表应用：短按切换综合仪表、BMS、电芯和 GPS，双击返回主页。
 - 设置应用：短按选择/修改，长按进入或退出编辑；双击可保存并退出。
 - 相册应用：短按下一张，长按重新扫描图片，双击返回主页。
+- NAS 应用：短按切换概览、系统趋势和存储页面；双击返回主页。
 - 超长按进入深度休眠；自动休眠默认 300 秒。
 
 ## 配置与安全

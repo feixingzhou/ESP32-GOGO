@@ -43,6 +43,16 @@ const AppDescriptor& AppShell::selected() const {
     return apps_[selected_];
 }
 
+const AppDescriptor& AppShell::enabled_at(uint8_t enabled_index) const {
+    uint8_t current = 0;
+    for (std::size_t index = 0; index < app_count_; ++index) {
+        if (!apps_[index].enabled) continue;
+        if (current == enabled_index) return apps_[index];
+        ++current;
+    }
+    return selected();
+}
+
 uint8_t AppShell::selected_enabled_index() const {
     uint8_t result = 0;
     for (uint8_t index = 0; index < selected_; ++index) {

@@ -54,7 +54,7 @@ constexpr uint32_t kClockWifiMaxSessionMs = 60000;
 AppSnapshot snapshot;
 AppShell app_shell;
 uint8_t bms_page;
-uint8_t nas_page;
+uint8_t nas_page_index;
 uint8_t setting_selected;
 bool setting_editing;
 uint32_t last_activity_ms;
@@ -168,9 +168,15 @@ void sync_navigation_snapshot() {
     snapshot.launcher_app_name = app_shell.selected().name;
     snapshot.launcher_selected = app_shell.selected_enabled_index();
     snapshot.launcher_count = app_shell.enabled_count();
+    for (uint8_t index = 0;
+         index < snapshot.launcher_count && index < APP_MAX_LAUNCHER_APPS; ++index) {
+        const AppDescriptor& app = app_shell.enabled_at(index);
+        snapshot.launcher_app_names[index] = app.name;
+        snapshot.launcher_app_ids[index] = static_cast<uint8_t>(app.id);
+    }
     snapshot.settings_selected = setting_selected;
     snapshot.settings_editing = setting_editing;
-    snapshot.nas_page = nas_page;
+    snapshot.nas_page = nas_page_index;
 
     snapshot.page = current_module().page();
 }
@@ -387,7 +393,7 @@ esp_err_t start_gallery_module() {
 void stop_gallery_module(AppStopReason) { gallery_exit(); }
 
 esp_err_t start_nas_module() {
-    nas_page = 0;
+    nas_page_index = 0;
     if (snapshot.settings.wifi_enabled) {
         wifi_session_active = true;
         const esp_err_t result = network_set_sta_active(
@@ -602,7 +608,7 @@ void button_gallery_module(button_event_t event) {
 
 void button_nas_module(button_event_t event) {
     if (event == BUTTON_EVENT_SHORT) {
-        nas_page = (nas_page + 1) % 3;
+        nas_page_index = (nas_page_index + 1) % 3;
         render_current();
     } else if (event == BUTTON_EVENT_DOUBLE) {
         go_home();

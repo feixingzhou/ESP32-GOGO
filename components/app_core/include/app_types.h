@@ -7,6 +7,7 @@ constexpr std::size_t APP_MAX_CELLS = 32;
 constexpr std::size_t APP_WEATHER_HOURS = 13;
 constexpr std::size_t APP_WIFI_PROFILE_COUNT = 5;
 constexpr std::size_t APP_NAS_DISK_COUNT = 6;
+constexpr std::size_t APP_MAX_LAUNCHER_APPS = 8;
 
 struct WifiProfile {
     char ssid[33] = {};
@@ -169,6 +170,8 @@ struct AppSnapshot {
     const char* launcher_app_name = "";
     uint8_t launcher_selected = 0;
     uint8_t launcher_count = 0;
+    const char* launcher_app_names[APP_MAX_LAUNCHER_APPS] = {};
+    uint8_t launcher_app_ids[APP_MAX_LAUNCHER_APPS] = {};
     uint8_t settings_selected = 0;
     bool settings_editing = false;
 };

@@ -47,6 +47,8 @@ struct LegacyClockView {
   const char* selectedAppSubtitle = "";
   uint8_t selectedAppIndex = 0;
   uint8_t enabledAppCount = 0;
+  const char* launcherAppNames[APP_MAX_LAUNCHER_APPS] = {};
+  uint8_t launcherAppIds[APP_MAX_LAUNCHER_APPS] = {};
   bool weatherOnline = false;
   bool weatherLive = false;
   float weatherTemperatureC = 0.0f;
@@ -224,13 +226,16 @@ struct HomeUi {
   lv_obj_t* chartValue[5]{};
   lv_obj_t* chartTime[5]{};
   lv_obj_t* launcher = nullptr;
-  lv_obj_t* launcherName = nullptr;
-  lv_obj_t* launcherDots[5]{};
+  lv_obj_t* launcherRow[3]{};
+  lv_obj_t* launcherIcon[3]{};
+  lv_obj_t* launcherName[3]{};
+  lv_obj_t* launcherHint[3]{};
   uint16_t* mediaPixels = nullptr;
   uint16_t* chartPixels = nullptr;
   uint8_t mediaCode = 0xFF;
   uint8_t iconCode = 0xFF;
   bool launcherVisible = false;
+  uint8_t launcherSelected = 0xFF;
   bool weatherVisible = false;
 } home;
 
@@ -360,6 +365,16 @@ uint16_t lerp565(uint16_t a, uint16_t b, float amount) {
                 ag + (bg - ag) * amount,
                 ab + (bb - ab) * amount);
 }
+
+// Implemented with the shared canvas primitives below.  Keep declarations
+// here because the dashboard renderers appear before those primitives.
+void drawSoftLine(uint16_t* pixels, int width, int height, float x0, float y0,
+                  float x1, float y1, uint16_t color);
+void drawSmoothCurve(uint16_t* pixels, int width, int height, const int* xs,
+                     const int* ys, uint8_t count, uint16_t color);
+void drawCurveShadow(uint16_t* pixels, int width, int height, const int* xs,
+                     const int* ys, uint8_t count, int baseline,
+                     uint16_t color, uint8_t peakAlpha = 62);
 
 uint16_t hsv565(float hue, float saturation = 1.0f, float value = 1.0f) {
   hue = fmodf(hue, 360.0f);
@@ -971,6 +986,10 @@ void drawTemperatureChart(const ClockView& view) {
       setPixel(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H, x, y + 1, color);
     }
   }
+  // The filled projection above keeps the dashboard's glow; this soft spline
+  // gives its edge a continuous, less mechanical motion between hourly points.
+  drawSmoothCurve(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H, sampleX, sampleY,
+                  5, rgb565(0, 232, 74));
   int currentHour = -1;
   if (view.timeText[0] >= '0' && view.timeText[0] <= '9' &&
       view.timeText[1] >= '0' && view.timeText[1] <= '9') {
@@ -1019,6 +1038,53 @@ void updateHomeWeatherMetrics(const ClockView& view) {
   if (view.weatherOnline) {
     lv_label_set_text_fmt(home.weatherMetricTitle[1], "风速 %u°", view.weatherWindDirectionDeg);
   }
+}
+
+void rebuildLauncherIcon(lv_obj_t* root, uint8_t appId, lv_color_t color) {
+  if (!root) return;
+  lv_obj_clean(root);
+  // AppId values are intentionally kept as wire-format bytes in AppSnapshot,
+  // so this display component remains independent from the app-shell header.
+  switch (appId) {
+    case 1:  // Instrument / BMS
+      iconPart(root, 4, 11, 28, 14, color, 3);
+      iconPart(root, 8, 14, 20, 8, C_CARD, 2);
+      iconPart(root, 14, 7, 8, 4, color, 1);
+      break;
+    case 2:  // Settings
+      iconPart(root, 11, 4, 14, 28, color, 5);
+      iconPart(root, 4, 11, 28, 14, color, 5);
+      iconPart(root, 13, 13, 10, 10, C_CARD, LV_RADIUS_CIRCLE);
+      break;
+    case 3:  // Gallery
+      iconPart(root, 3, 6, 30, 24, color, 4);
+      iconPart(root, 6, 9, 24, 18, C_CARD, 2);
+      iconPart(root, 9, 12, 5, 5, C_YELLOW, LV_RADIUS_CIRCLE);
+      iconPart(root, 9, 22, 15, 2, color, 1);
+      iconPart(root, 18, 19, 8, 5, color, 1);
+      break;
+    case 4:  // NAS
+      iconPart(root, 5, 6, 28, 25, color, 4);
+      iconPart(root, 8, 10, 22, 1, C_CARD, 0);
+      iconPart(root, 8, 18, 22, 1, C_CARD, 0);
+      iconPart(root, 9, 13, 3, 3, C_GREEN, LV_RADIUS_CIRCLE);
+      iconPart(root, 9, 21, 3, 3, C_GREEN, LV_RADIUS_CIRCLE);
+      break;
+    case 5:  // Camera
+      iconPart(root, 4, 11, 29, 18, color, 5);
+      iconPart(root, 10, 7, 10, 5, color, 1);
+      iconPart(root, 13, 14, 11, 11, C_CARD, LV_RADIUS_CIRCLE);
+      iconPart(root, 16, 17, 5, 5, color, LV_RADIUS_CIRCLE);
+      break;
+    default:
+      iconPart(root, 6, 6, 24, 24, color, 6);
+      break;
+  }
+}
+
+uint8_t launcherWrap(uint8_t value, int offset, uint8_t count) {
+  if (!count) return 0;
+  return static_cast<uint8_t>((static_cast<int>(value) + offset + count) % count);
 }
 
 void createHome() {
@@ -1094,15 +1160,28 @@ void createHome() {
   }
   iconPart(home.chartPanel, 8, 58, 214, 1, C_FAINT, 0);
 
-  // The existing app launcher remains as a transient overlay.  It is outside
-  // the normal CLOCK composition and therefore does not alter the exported
-  // layout when hidden.
-  home.launcher = createPanel(home.screen, 20, 320, 200, 72, 18);
+  // A compact vertical carousel: the selected app has the visual focus while
+  // the adjacent entries remain visible enough to make the next key press
+  // predictable.  It is an overlay, so the regular clock page stays intact.
+  home.launcher = createPanel(home.screen, 12, 330, 216, 164, 18);
   lv_obj_set_style_bg_color(home.launcher, C_CARD_ALT, 0);
-  home.launcherName = createLabel(home.launcher, &lv_font_jkbms_12,
-                                  C_WHITE, 12, 15, 176, LV_TEXT_ALIGN_CENTER);
-  for (uint8_t i = 0; i < 5; ++i) {
-    home.launcherDots[i] = iconPart(home.launcher, 68 + i * 16, 49, 5, 3, C_FAINT, 2);
+  for (uint8_t index = 0; index < 3; ++index) {
+    const int y = 7 + index * 50;
+    home.launcherRow[index] = lv_obj_create(home.launcher);
+    lv_obj_remove_style_all(home.launcherRow[index]);
+    lv_obj_set_pos(home.launcherRow[index], 7, y);
+    lv_obj_set_size(home.launcherRow[index], 202, 43);
+    lv_obj_set_style_radius(home.launcherRow[index], 10, 0);
+    home.launcherIcon[index] = lv_obj_create(home.launcherRow[index]);
+    lv_obj_remove_style_all(home.launcherIcon[index]);
+    lv_obj_set_pos(home.launcherIcon[index], 8, 3);
+    lv_obj_set_size(home.launcherIcon[index], 36, 36);
+    home.launcherName[index] = createLabel(home.launcherRow[index],
+                                           &lv_font_jkbms_16, C_WHITE,
+                                           55, 5, 132, LV_TEXT_ALIGN_LEFT);
+    home.launcherHint[index] = createLabel(home.launcherRow[index],
+                                           &lv_font_dashboard_micro_7, C_DIM,
+                                           55, 24, 132, LV_TEXT_ALIGN_LEFT);
   }
 }
 
@@ -1295,6 +1374,10 @@ void drawPowerChart(bool valid) {
       setPixel(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H, x, y, color);
       setPixel(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H, x, y + 1, color);
     }
+    drawSoftLine(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H,
+                 static_cast<float>(x0), static_cast<float>(y0),
+                 static_cast<float>(x1), static_cast<float>(y1),
+                 powerChartColor((v0 + v1) * 0.5f));
   }
   const int endX = plotLeft + lroundf((offset + count - 1) *
                                      (plotRight - plotLeft) /
@@ -1422,8 +1505,9 @@ void drawBmsChart(bool valid) {
         uint16_t& pixel = bmsUi.chartPixels[y * BMS_CHART_W + x];
         pixel = blend565(pixel, shaded, static_cast<uint8_t>(opacity * 255));
       }
-      drawLine(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H,
-               x - 1, curve[x - 1], x, curve[x], color);
+      drawSoftLine(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H,
+                   static_cast<float>(x - 1), static_cast<float>(curve[x - 1]),
+                   static_cast<float>(x), static_cast<float>(curve[x]), color);
     }
   }
   lv_obj_invalidate(bmsUi.chart);
@@ -1820,15 +1904,32 @@ void lvglUiShowClock(const ClockView& view) {
   updateHomeWeatherMetrics(view);
   if (home.launcherVisible != view.launcherVisible) {
     home.launcherVisible = view.launcherVisible;
-    animateY(home.launcher, view.launcherVisible ? 238 : 320);
+    animateY(home.launcher, view.launcherVisible ? 148 : 330);
   }
-  lv_label_set_text(home.launcherName, view.selectedAppName ? view.selectedAppName : "");
-  for (uint8_t i = 0; i < 5; ++i) {
-    const bool enabled = i < view.enabledAppCount;
-    lv_obj_set_style_bg_color(home.launcherDots[i],
-        enabled && i == view.selectedAppIndex ? C_GREEN : C_FAINT, 0);
-    if (enabled) lv_obj_clear_flag(home.launcherDots[i], LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(home.launcherDots[i], LV_OBJ_FLAG_HIDDEN);
+  const uint8_t count = std::min<uint8_t>(view.enabledAppCount,
+                                          APP_MAX_LAUNCHER_APPS);
+  for (uint8_t slot = 0; slot < 3; ++slot) {
+    const bool selected = slot == 1;
+    const uint8_t index = launcherWrap(view.selectedAppIndex,
+                                       static_cast<int>(slot) - 1, count);
+    const char* name = count ? view.launcherAppNames[index] : "";
+    const uint8_t appId = count ? view.launcherAppIds[index] : 0;
+    const lv_color_t color = selected ? C_GREEN : C_DIM;
+    lv_label_set_text(home.launcherName[slot], name ? name : "");
+    // The micro font intentionally has a compact ASCII-only glyph set.  Keep
+    // launcher guidance ASCII so missing CJK glyphs never render as squares.
+    lv_label_set_text(home.launcherHint[slot], selected ? "PRESS NEXT / HOLD OPEN" :
+                                                  slot == 0 ? "PREVIOUS" : "NEXT");
+    lv_obj_set_style_text_color(home.launcherName[slot], selected ? C_WHITE : C_DIM, 0);
+    lv_obj_set_style_text_color(home.launcherHint[slot], selected ? C_GREEN : C_FAINT, 0);
+    lv_obj_set_style_bg_color(home.launcherRow[slot], selected ? C_CARD : C_CARD_ALT, 0);
+    lv_obj_set_style_bg_opa(home.launcherRow[slot], selected ? LV_OPA_COVER : LV_OPA_30, 0);
+    lv_obj_set_style_opa(home.launcherRow[slot], selected ? LV_OPA_COVER : LV_OPA_60, 0);
+    rebuildLauncherIcon(home.launcherIcon[slot], appId, color);
+  }
+  if (view.launcherVisible && home.launcherSelected != view.selectedAppIndex) {
+    home.launcherSelected = view.selectedAppIndex;
+    lv_obj_fade_in(home.launcherRow[1], 140, 0);
   }
 }
 
@@ -2238,6 +2339,10 @@ LegacyClockView toLegacyClock(const AppSnapshot& snapshot) {
   view.selectedAppName = snapshot.launcher_app_name;
   view.selectedAppIndex = snapshot.launcher_selected;
   view.enabledAppCount = snapshot.launcher_count;
+  for (uint8_t index = 0; index < APP_MAX_LAUNCHER_APPS; ++index) {
+    view.launcherAppNames[index] = snapshot.launcher_app_names[index];
+    view.launcherAppIds[index] = snapshot.launcher_app_ids[index];
+  }
   return view;
 }
 
@@ -2263,6 +2368,10 @@ struct NasUi {
   uint32_t downHistory[POWER_HISTORY_POINTS]{};
   uint32_t upHistory[POWER_HISTORY_POINTS]{};
   uint8_t historyCount = 0;
+  // The graph follows recent traffic rather than holding a one-off burst as
+  // its scale for the whole 60-second history.  Older bursts remain visible
+  // at the top edge, while the current low-rate trace stays readable.
+  uint32_t networkScalePeak = 0;
   uint32_t lastRevision = 0;
 };
 
@@ -2288,7 +2397,7 @@ void createNasScreen() {
                                 7, 5, 125);
   lv_label_set_text(title, "UGOS Monitor");
   nasUi.state = createLabel(nasUi.screen, &lv_font_dashboard_micro_7, C_DIM,
-                            128, 5, 40, LV_TEXT_ALIGN_RIGHT);
+                            128, 8, 40, LV_TEXT_ALIGN_RIGHT);
   lv_label_set_text(nasUi.state, "OFFLINE");
   nasUi.statusWifi = createLabel(nasUi.screen, &lv_font_montserrat_10,
                                  C_FAINT, 174, 5, 16, LV_TEXT_ALIGN_CENTER);
@@ -2356,8 +2465,8 @@ void createNasScreen() {
                          POWER_CHART_H, LV_COLOR_FORMAT_RGB565);
     lv_obj_set_pos(nasUi.chart, 2, 1);
   }
-  lv_obj_t* networkTitle = createLabel(networkCard, &lv_font_dashboard_micro_7,
-                                       C_WHITE, 8, 8, 92);
+  lv_obj_t* networkTitle = createLabel(networkCard, &lv_font_jkbms_12,
+                                       C_WHITE, 8, 6, 120);
   lv_label_set_text(networkTitle, "ETH0  60 SEC");
 
   lv_obj_t* downIcon = createLabel(nasUi.screen, &lv_font_montserrat_10,
@@ -2371,9 +2480,11 @@ void createNasScreen() {
   nasUi.upload = createLabel(nasUi.screen, &lv_font_jkbms_12, C_WHITE,
                              139, 211, 88, LV_TEXT_ALIGN_LEFT);
 
-  lv_obj_t* disks = createPanel(nasUi.screen, 8, 237, 224, 67, 10);
-  lv_obj_t* disksTitle = createLabel(disks, &lv_font_dashboard_micro_7,
-                                     C_DIM, 10, 2, 80);
+  // Keep the original bottom edge at y=304 while giving the volume panel a
+  // little more headroom under the network-rate row.
+  lv_obj_t* disks = createPanel(nasUi.screen, 8, 233, 224, 71, 10);
+  lv_obj_t* disksTitle = createLabel(disks, &lv_font_jkbms_12,
+                                     C_DIM, 10, 2, 100);
   lv_label_set_text(disksTitle, "VOLUMES");
   for (uint8_t index = 0; index < APP_NAS_DISK_COUNT; ++index) {
     const int column = index % 3;
@@ -2391,7 +2502,7 @@ void createNasScreen() {
     lv_obj_set_style_radius(nasUi.diskBar[index], 2, LV_PART_MAIN);
     lv_obj_set_style_radius(nasUi.diskBar[index], 2, LV_PART_INDICATOR);
   }
-  addPageDots(nasUi.screen, 3);
+  addPageDots(nasUi.screen, 0, 3);
 }
 
 void pushNasNetwork(uint32_t down, uint32_t up) {
@@ -2424,32 +2535,55 @@ void drawNasChart() {
              plotLeft, y, plotRight, y, rgb565(29, 29, 31));
   }
   if (nasUi.historyCount < 2) { lv_obj_invalidate(nasUi.chart); return; }
-  uint32_t peak = 1;
-  for (uint8_t index = 0; index < nasUi.historyCount; ++index) {
-    peak = std::max(peak, nasUi.downHistory[index]);
-    peak = std::max(peak, nasUi.upHistory[index]);
+  // A single transfer burst used to set the scale for all 60 samples.  Once
+  // the burst ended, normal traffic was drawn against that stale maximum and
+  // looked like a flat line.  Use the most recent four samples as the target
+  // range; scale up immediately, but decay a former peak quickly and smoothly.
+  constexpr uint8_t kNetworkScaleWindow = 4;
+  const uint8_t firstRecent = nasUi.historyCount > kNetworkScaleWindow
+      ? nasUi.historyCount - kNetworkScaleWindow : 0;
+  uint32_t recentPeak = 1;
+  for (uint8_t index = firstRecent; index < nasUi.historyCount; ++index) {
+    recentPeak = std::max(recentPeak, nasUi.downHistory[index]);
+    recentPeak = std::max(recentPeak, nasUi.upHistory[index]);
   }
+  const uint32_t targetPeak = std::max<uint32_t>(1, recentPeak + recentPeak / 5);
+  if (nasUi.networkScalePeak < targetPeak) {
+    nasUi.networkScalePeak = targetPeak;
+  } else {
+    // 70% per new sample: after a burst, useful detail returns within a few
+    // three-second refreshes rather than waiting for it to leave history.
+    nasUi.networkScalePeak = std::max<uint32_t>(
+        targetPeak, (nasUi.networkScalePeak * 70 + 99) / 100);
+  }
+  const uint32_t peak = std::max<uint32_t>(1, nasUi.networkScalePeak);
   auto mapY = [=](uint32_t value) {
     return plotBottom - static_cast<int>(
-        static_cast<uint64_t>(value) * (plotBottom - plotTop) / peak);
+        static_cast<uint64_t>(std::min(value, peak)) *
+        (plotBottom - plotTop) / peak);
   };
   const uint8_t offset = POWER_HISTORY_POINTS - nasUi.historyCount;
-  for (uint8_t index = 1; index < nasUi.historyCount; ++index) {
-    const int x0 = plotLeft + (offset + index - 1) * (plotRight - plotLeft) /
-                 (POWER_HISTORY_POINTS - 1);
-    const int x1 = plotLeft + (offset + index) * (plotRight - plotLeft) /
-                 (POWER_HISTORY_POINTS - 1);
-    drawLine(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H,
-             x0, mapY(nasUi.downHistory[index - 1]), x1, mapY(nasUi.downHistory[index]),
-             rgb565(28, 143, 255));
-    drawLine(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H,
-             x0, mapY(nasUi.upHistory[index - 1]), x1, mapY(nasUi.upHistory[index]),
-             rgb565(0, 232, 74));
+  int xs[POWER_HISTORY_POINTS];
+  int downYs[POWER_HISTORY_POINTS];
+  int upYs[POWER_HISTORY_POINTS];
+  for (uint8_t index = 0; index < nasUi.historyCount; ++index) {
+    xs[index] = plotLeft + (offset + index) * (plotRight - plotLeft) /
+                (POWER_HISTORY_POINTS - 1);
+    downYs[index] = mapY(nasUi.downHistory[index]);
+    upYs[index] = mapY(nasUi.upHistory[index]);
   }
+  drawCurveShadow(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, downYs,
+                  nasUi.historyCount, plotBottom, rgb565(28, 143, 255));
+  drawSmoothCurve(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, downYs,
+                  nasUi.historyCount, rgb565(28, 143, 255));
+  drawCurveShadow(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, upYs,
+                  nasUi.historyCount, plotBottom, rgb565(0, 232, 74));
+  drawSmoothCurve(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, upYs,
+                  nasUi.historyCount, rgb565(0, 232, 74));
   lv_obj_invalidate(nasUi.chart);
 }
 
-void renderNas(const NasState& nas, bool wifiConnected, uint32_t revision) {
+void renderNasOverview(const NasState& nas, bool wifiConnected, uint32_t revision) {
   createNasScreen();
   const bool live = nas.connected && nas.valid;
   const char* state = !nas.configured ? "SETUP" : live ? "LIVE" :
@@ -2461,6 +2595,8 @@ void renderNas(const NasState& nas, bool wifiConnected, uint32_t revision) {
   lv_obj_set_style_text_color(nasUi.statusGps, C_FAINT, 0);
   lv_obj_set_style_text_color(nasUi.statusBle, C_FAINT, 0);
   if (!live) {
+    nasUi.historyCount = 0;
+    nasUi.networkScalePeak = 0;
     lv_label_set_text(nasUi.cpu, "--");
     lv_label_set_text(nasUi.memory, "--");
     lv_label_set_text(nasUi.temperature, "--");
@@ -2498,6 +2634,375 @@ void renderNas(const NasState& nas, bool wifiConnected, uint32_t revision) {
   }
   drawNasChart();
   loadPage(nasUi.screen, Page::NAS);
+}
+
+struct NasAuxHeader {
+  lv_obj_t* state = nullptr;
+  lv_obj_t* wifi = nullptr;
+  lv_obj_t* gps = nullptr;
+  lv_obj_t* ble = nullptr;
+};
+
+constexpr int16_t NAS_TREND_CHART_W = 204;
+constexpr int16_t NAS_TREND_CHART_H = 30;
+constexpr uint8_t NAS_TREND_HISTORY_POINTS = 20;
+
+struct NasTrendUi {
+  lv_obj_t* screen = nullptr;
+  NasAuxHeader header;
+  lv_obj_t* value[3]{};
+  lv_obj_t* detail[3]{};
+  lv_obj_t* chart[3]{};
+  uint16_t* pixels[3]{};
+  float history[3][NAS_TREND_HISTORY_POINTS]{};
+  uint8_t historyCount = 0;
+  uint32_t lastSampleMs = 0;
+};
+
+struct NasStorageUi {
+  lv_obj_t* screen = nullptr;
+  NasAuxHeader header;
+  lv_obj_t* name[APP_NAS_DISK_COUNT]{};
+  lv_obj_t* percent[APP_NAS_DISK_COUNT]{};
+  lv_obj_t* detail[APP_NAS_DISK_COUNT]{};
+  lv_obj_t* bar[APP_NAS_DISK_COUNT]{};
+};
+
+NasTrendUi nasTrend;
+NasStorageUi nasStorage;
+
+void createNasAuxHeader(lv_obj_t* screen, NasAuxHeader& header,
+                        const char* title, uint8_t selected) {
+  lv_obj_t* titleLabel = createLabel(screen, &lv_font_jkbms_12, C_WHITE,
+                                     7, 5, 124);
+  lv_label_set_text(titleLabel, title);
+  header.state = createLabel(screen, &lv_font_dashboard_micro_7, C_DIM,
+                             128, 8, 40, LV_TEXT_ALIGN_RIGHT);
+  header.wifi = createLabel(screen, &lv_font_montserrat_10,
+                            C_FAINT, 174, 5, 16, LV_TEXT_ALIGN_CENTER);
+  header.gps = createLabel(screen, &lv_font_montserrat_10,
+                           C_FAINT, 194, 5, 16, LV_TEXT_ALIGN_CENTER);
+  header.ble = createLabel(screen, &lv_font_montserrat_10,
+                           C_FAINT, 214, 5, 16, LV_TEXT_ALIGN_CENTER);
+  lv_label_set_text(header.wifi, LV_SYMBOL_WIFI);
+  lv_label_set_text(header.gps, LV_SYMBOL_GPS);
+  lv_label_set_text(header.ble, LV_SYMBOL_BLUETOOTH);
+  addPageDots(screen, selected, 3);
+}
+
+void updateNasAuxHeader(NasAuxHeader& header, const NasState& nas,
+                        bool wifiConnected) {
+  const bool live = nas.connected && nas.valid;
+  lv_label_set_text(header.state, !nas.configured ? "SETUP" : live ? "LIVE" :
+                    wifiConnected ? "CONNECTING" : "NO WIFI");
+  lv_obj_set_style_text_color(header.state, live ? C_GREEN : C_DIM, 0);
+  lv_obj_set_style_text_color(header.wifi, wifiConnected ? C_WHITE : C_FAINT, 0);
+  lv_obj_set_style_text_color(header.gps, C_FAINT, 0);
+  lv_obj_set_style_text_color(header.ble, C_FAINT, 0);
+}
+
+void createNasTrendScreen() {
+  if (nasTrend.screen) return;
+  nasTrend.screen = createScreen();
+  createNasAuxHeader(nasTrend.screen, nasTrend.header, "SYSTEM TRENDS", 1);
+  const char* titles[3] = {"CPU LOAD", "MEMORY", "CPU TEMP"};
+  const char* details[3] = {"FREQ", "MEM", "FAN"};
+  const lv_color_t colors[3] = {C_BLUE, C_GREEN, C_ORANGE};
+  for (uint8_t index = 0; index < 3; ++index) {
+    const int y = 26 + index * 86;
+    lv_obj_t* panel = createPanel(nasTrend.screen, 8, y, 224, 80, 10);
+    lv_obj_t* title = createLabel(panel, &lv_font_jkbms_12, C_DIM,
+                                  9, 5, 100);
+    lv_label_set_text(title, titles[index]);
+    nasTrend.value[index] = createLabel(panel, &lv_font_dashboard_label_12,
+                                        colors[index], 125, 5, 90,
+                                        LV_TEXT_ALIGN_RIGHT);
+    nasTrend.pixels[index] = allocCanvasPixels(NAS_TREND_CHART_W,
+                                               NAS_TREND_CHART_H,
+                                               "NAS trend");
+    if (nasTrend.pixels[index]) {
+      nasTrend.chart[index] = lv_canvas_create(panel);
+      lv_canvas_set_buffer(nasTrend.chart[index], nasTrend.pixels[index],
+                           NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+                           LV_COLOR_FORMAT_RGB565);
+      lv_obj_set_pos(nasTrend.chart[index], 8, 23);
+    }
+    lv_obj_t* detailTitle = createLabel(panel, &lv_font_jkbms_12,
+                                        C_DIM, 9, 58, 52);
+    lv_label_set_text(detailTitle, details[index]);
+    nasTrend.detail[index] = createLabel(panel, &lv_font_jkbms_12,
+                                         C_WHITE, 65, 58, 150,
+                                         LV_TEXT_ALIGN_RIGHT);
+  }
+}
+
+// Canvas lines are normally drawn at integer coordinates, which makes low-rate
+// telemetry look noticeably stair-stepped.  Blend the edge pixels and sample a
+// Catmull-Rom spline between the measured points for the live data traces.
+void blendPixel(uint16_t* pixels, int width, int height, int x, int y,
+                uint16_t color, uint8_t alpha) {
+  if (!pixels || x < 0 || y < 0 || x >= width || y >= height) return;
+  uint16_t& pixel = pixels[y * width + x];
+  pixel = blend565(pixel, color, alpha);
+}
+
+void drawSoftLine(uint16_t* pixels, int width, int height, float x0, float y0,
+                  float x1, float y1, uint16_t color) {
+  const int steps = std::max(1, static_cast<int>(ceilf(std::max(fabsf(x1 - x0),
+                                                              fabsf(y1 - y0)))));
+  for (int step = 0; step <= steps; ++step) {
+    const float t = step / static_cast<float>(steps);
+    const float x = x0 + (x1 - x0) * t;
+    const float y = y0 + (y1 - y0) * t;
+    const int px = static_cast<int>(floorf(x));
+    const int py = static_cast<int>(floorf(y));
+    const float fx = x - px;
+    const float fy = y - py;
+    blendPixel(pixels, width, height, px, py, color,
+               static_cast<uint8_t>((1.0f - fx) * (1.0f - fy) * 255));
+    blendPixel(pixels, width, height, px + 1, py, color,
+               static_cast<uint8_t>(fx * (1.0f - fy) * 255));
+    blendPixel(pixels, width, height, px, py + 1, color,
+               static_cast<uint8_t>((1.0f - fx) * fy * 255));
+    blendPixel(pixels, width, height, px + 1, py + 1, color,
+               static_cast<uint8_t>(fx * fy * 255));
+  }
+}
+
+void drawCurveShadow(uint16_t* pixels, int width, int height, const int* xs,
+                     const int* ys, uint8_t count, int baseline,
+                     uint16_t color, uint8_t peakAlpha) {
+  if (!pixels || !xs || !ys || count < 2) return;
+  baseline = constrain(baseline, 0, height - 1);
+  for (uint8_t segment = 0; segment + 1 < count; ++segment) {
+    const int x0 = xs[segment];
+    const int x1 = xs[segment + 1];
+    for (int x = x0; x <= x1; ++x) {
+      const float t = x1 == x0 ? 0.0f : (x - x0) / static_cast<float>(x1 - x0);
+      const int y = static_cast<int>(lroundf(ys[segment] +
+                                             (ys[segment + 1] - ys[segment]) * t));
+      const int distance = std::max(1, baseline - y);
+      for (int fillY = y + 1; fillY <= baseline; ++fillY) {
+        const uint8_t alpha = static_cast<uint8_t>(
+            peakAlpha * (baseline - fillY + 1) / static_cast<float>(distance));
+        blendPixel(pixels, width, height, x, fillY, color, alpha);
+      }
+    }
+  }
+}
+
+void drawSmoothCurve(uint16_t* pixels, int width, int height, const int* xs,
+                     const int* ys, uint8_t count, uint16_t color) {
+  if (!pixels || !xs || !ys || count < 2) return;
+  for (uint8_t segment = 0; segment + 1 < count; ++segment) {
+    const int p0 = segment ? segment - 1 : segment;
+    const int p1 = segment;
+    const int p2 = segment + 1;
+    const int p3 = segment + 2 < count ? segment + 2 : p2;
+    const int steps = std::max(2, (xs[p2] - xs[p1]) / 2);
+    float lastX = static_cast<float>(xs[p1]);
+    float lastY = static_cast<float>(ys[p1]);
+    for (int step = 1; step <= steps; ++step) {
+      const float t = step / static_cast<float>(steps);
+      const float t2 = t * t;
+      const float t3 = t2 * t;
+      const float x = 0.5f * ((2.0f * xs[p1]) + (-xs[p0] + xs[p2]) * t +
+          (2.0f * xs[p0] - 5.0f * xs[p1] + 4.0f * xs[p2] - xs[p3]) * t2 +
+          (-xs[p0] + 3.0f * xs[p1] - 3.0f * xs[p2] + xs[p3]) * t3);
+      const float y = 0.5f * ((2.0f * ys[p1]) + (-ys[p0] + ys[p2]) * t +
+          (2.0f * ys[p0] - 5.0f * ys[p1] + 4.0f * ys[p2] - ys[p3]) * t2 +
+          (-ys[p0] + 3.0f * ys[p1] - 3.0f * ys[p2] + ys[p3]) * t3);
+      drawSoftLine(pixels, width, height, lastX, lastY, x, y, color);
+      lastX = x;
+      lastY = y;
+    }
+  }
+}
+
+void createNasStorageScreen() {
+  if (nasStorage.screen) return;
+  nasStorage.screen = createScreen();
+  createNasAuxHeader(nasStorage.screen, nasStorage.header, "STORAGE", 2);
+  for (uint8_t index = 0; index < APP_NAS_DISK_COUNT; ++index) {
+    const int y = 26 + index * 45;
+    lv_obj_t* panel = createPanel(nasStorage.screen, 8, y, 224, 41, 8);
+    nasStorage.name[index] = createLabel(panel, &lv_font_jkbms_12, C_WHITE,
+                                         8, 5, 50);
+    nasStorage.percent[index] = createLabel(panel, &lv_font_jkbms_12, C_DIM,
+                                            174, 5, 42, LV_TEXT_ALIGN_RIGHT);
+    nasStorage.bar[index] = lv_bar_create(panel);
+    lv_obj_set_pos(nasStorage.bar[index], 8, 25);
+    lv_obj_set_size(nasStorage.bar[index], 208, 5);
+    lv_bar_set_range(nasStorage.bar[index], 0, 100);
+    lv_obj_set_style_bg_color(nasStorage.bar[index], C_FAINT, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(nasStorage.bar[index], LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(nasStorage.bar[index], 3, LV_PART_MAIN);
+    lv_obj_set_style_radius(nasStorage.bar[index], 3, LV_PART_INDICATOR);
+    nasStorage.detail[index] = createLabel(panel, &lv_font_jkbms_12,
+                                           C_DIM, 62, 5, 105,
+                                           LV_TEXT_ALIGN_CENTER);
+  }
+}
+
+void pushNasTrend(const NasState& nas) {
+  if (nasTrend.historyCount < NAS_TREND_HISTORY_POINTS) {
+    const uint8_t point = nasTrend.historyCount++;
+    nasTrend.history[0][point] = nas.cpu_percent;
+    nasTrend.history[1][point] = nas.memory_percent;
+    nasTrend.history[2][point] = nas.cpu_temperature_c;
+    return;
+  }
+  for (uint8_t line = 0; line < 3; ++line) {
+    memmove(nasTrend.history[line], nasTrend.history[line] + 1,
+            (NAS_TREND_HISTORY_POINTS - 1) * sizeof(float));
+  }
+  nasTrend.history[0][NAS_TREND_HISTORY_POINTS - 1] = nas.cpu_percent;
+  nasTrend.history[1][NAS_TREND_HISTORY_POINTS - 1] = nas.memory_percent;
+  nasTrend.history[2][NAS_TREND_HISTORY_POINTS - 1] = nas.cpu_temperature_c;
+}
+
+void drawNasTrend(uint8_t index, lv_color_t color) {
+  if (!nasTrend.pixels[index] || !nasTrend.chart[index]) return;
+  fillCanvas(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+             rgb565(11, 11, 12));
+  constexpr int left = 2;
+  constexpr int right = NAS_TREND_CHART_W - 3;
+  constexpr int top = 2;
+  constexpr int bottom = NAS_TREND_CHART_H - 3;
+  for (int x : {left, NAS_TREND_CHART_W / 2, right}) {
+    drawLine(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+             x, top, x, bottom, rgb565(29, 29, 31));
+  }
+  if (nasTrend.historyCount < 2) {
+    lv_obj_invalidate(nasTrend.chart[index]);
+    return;
+  }
+  float minimum = nasTrend.history[index][0];
+  float maximum = minimum;
+  for (uint8_t point = 1; point < nasTrend.historyCount; ++point) {
+    minimum = std::min(minimum, nasTrend.history[index][point]);
+    maximum = std::max(maximum, nasTrend.history[index][point]);
+  }
+  const float padding = index == 2 ? 2.0f : 5.0f;
+  minimum -= padding;
+  maximum += padding;
+  if (maximum - minimum < padding * 2.0f) maximum = minimum + padding * 2.0f;
+  const uint8_t offset = NAS_TREND_HISTORY_POINTS - nasTrend.historyCount;
+  auto mapY = [&](float value) {
+    return top + static_cast<int>(lroundf(
+        (maximum - value) / (maximum - minimum) * (bottom - top)));
+  };
+  int xs[NAS_TREND_HISTORY_POINTS];
+  int ys[NAS_TREND_HISTORY_POINTS];
+  for (uint8_t point = 0; point < nasTrend.historyCount; ++point) {
+    xs[point] = left + (offset + point) * (right - left) /
+                (NAS_TREND_HISTORY_POINTS - 1);
+    ys[point] = mapY(nasTrend.history[index][point]);
+  }
+  const uint16_t trace = lv_color_to_u16(color);
+  drawCurveShadow(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+                  xs, ys, nasTrend.historyCount, bottom, trace, 50);
+  drawSmoothCurve(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+                  xs, ys, nasTrend.historyCount, trace);
+  lv_obj_invalidate(nasTrend.chart[index]);
+}
+
+void formatNasBytes(char* text, size_t textSize, uint64_t bytes) {
+  if (!bytes) { std::snprintf(text, textSize, "--"); return; }
+  constexpr uint64_t kTiB = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  if (bytes >= kTiB) std::snprintf(text, textSize, "%.1f TB", bytes / static_cast<float>(kTiB));
+  else if (bytes >= kGiB) std::snprintf(text, textSize, "%.1f GB", bytes / static_cast<float>(kGiB));
+  else std::snprintf(text, textSize, "%.0f MB", bytes / static_cast<float>(kMiB));
+}
+
+void formatNasCompactBytes(char* text, size_t textSize, uint64_t bytes) {
+  if (!bytes) { std::snprintf(text, textSize, "--"); return; }
+  constexpr uint64_t kTiB = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  if (bytes >= kTiB) std::snprintf(text, textSize, "%.1fT", bytes / static_cast<float>(kTiB));
+  else if (bytes >= kGiB) std::snprintf(text, textSize, "%.1fG", bytes / static_cast<float>(kGiB));
+  else std::snprintf(text, textSize, "%.0fM", bytes / static_cast<float>(kMiB));
+}
+
+void renderNasTrend(const NasState& nas, bool wifiConnected) {
+  createNasTrendScreen();
+  updateNasAuxHeader(nasTrend.header, nas, wifiConnected);
+  const bool live = nas.connected && nas.valid;
+  if (!live) {
+    nasTrend.historyCount = 0;
+    nasTrend.lastSampleMs = 0;
+    for (uint8_t index = 0; index < 3; ++index) {
+      lv_label_set_text(nasTrend.value[index], "--");
+      lv_label_set_text(nasTrend.detail[index], "--");
+      drawNasTrend(index, index == 0 ? C_BLUE : index == 1 ? C_GREEN : C_ORANGE);
+    }
+  } else {
+    const uint32_t now = millis();
+    if (!nasTrend.lastSampleMs || now - nasTrend.lastSampleMs >= 3000) {
+      pushNasTrend(nas);
+      nasTrend.lastSampleMs = now;
+    }
+    setLabelPrintf(nasTrend.value[0], "%.0f%%", nas.cpu_percent);
+    setLabelPrintf(nasTrend.value[1], "%.0f%%", nas.memory_percent);
+    setLabelPrintf(nasTrend.value[2], "%.0f°", nas.cpu_temperature_c);
+    if (nas.cpu_frequency_mhz) setLabelPrintf(nasTrend.detail[0], "%lu MHz", static_cast<unsigned long>(nas.cpu_frequency_mhz));
+    else lv_label_set_text(nasTrend.detail[0], "--");
+    char total[20]; char available[20];
+    formatNasBytes(total, sizeof(total), nas.memory_total_bytes);
+    formatNasBytes(available, sizeof(available), nas.memory_available_bytes);
+    if (nas.memory_total_bytes) setLabelPrintf(nasTrend.detail[1], "%s / %s", total, available);
+    else lv_label_set_text(nasTrend.detail[1], "--");
+    if (nas.fan_rpm) setLabelPrintf(nasTrend.detail[2], "%u RPM", nas.fan_rpm);
+    else lv_label_set_text(nasTrend.detail[2], "--");
+    drawNasTrend(0, C_BLUE);
+    drawNasTrend(1, C_GREEN);
+    drawNasTrend(2, C_ORANGE);
+  }
+  loadPage(nasTrend.screen, Page::NAS);
+}
+
+void renderNasStorage(const NasState& nas, bool wifiConnected) {
+  createNasStorageScreen();
+  updateNasAuxHeader(nasStorage.header, nas, wifiConnected);
+  const bool live = nas.connected && nas.valid;
+  for (uint8_t index = 0; index < APP_NAS_DISK_COUNT; ++index) {
+    if (live && nas.disk_online[index]) {
+      const float used = nas.disk_used_percent[index];
+      const lv_color_t color = used >= 90.0f ? C_RED : used > 75.0f ? C_YELLOW : C_GREEN;
+      if (nas.disk_name[index][0]) lv_label_set_text(nasStorage.name[index], nas.disk_name[index]);
+      else setLabelPrintf(nasStorage.name[index], "DISK %u", index + 1);
+      setLabelPrintf(nasStorage.percent[index], "%.0f%%", used);
+      lv_obj_set_style_text_color(nasStorage.percent[index], color, 0);
+      lv_obj_set_style_bg_color(nasStorage.bar[index], color, LV_PART_INDICATOR);
+      lv_obj_set_style_bg_opa(nasStorage.bar[index], LV_OPA_COVER, LV_PART_INDICATOR);
+      lv_bar_set_value(nasStorage.bar[index], constrain(static_cast<int>(lroundf(used)), 0, 100), LV_ANIM_OFF);
+      char total[12]; char available[12];
+      formatNasCompactBytes(total, sizeof(total), nas.disk_total_bytes[index]);
+      formatNasCompactBytes(available, sizeof(available), nas.disk_available_bytes[index]);
+      if (nas.disk_total_bytes[index]) setLabelPrintf(nasStorage.detail[index], "%s / %s", total, available);
+      else lv_label_set_text(nasStorage.detail[index], "-- / --");
+    } else {
+      setLabelPrintf(nasStorage.name[index], "DISK %u", index + 1);
+      lv_label_set_text(nasStorage.percent[index], "--");
+      lv_obj_set_style_text_color(nasStorage.percent[index], C_DIM, 0);
+      lv_obj_set_style_bg_color(nasStorage.bar[index], C_DIM, LV_PART_INDICATOR);
+      lv_bar_set_value(nasStorage.bar[index], 0, LV_ANIM_OFF);
+      lv_label_set_text(nasStorage.detail[index], "OFFLINE");
+    }
+  }
+  loadPage(nasStorage.screen, Page::NAS);
+}
+
+void renderNas(const NasState& nas, bool wifiConnected, uint32_t revision,
+               uint8_t page) {
+  switch (page % 3) {
+    case 0: renderNasOverview(nas, wifiConnected, revision); break;
+    case 1: renderNasTrend(nas, wifiConnected); break;
+    default: renderNasStorage(nas, wifiConnected); break;
+  }
 }
 
 }  // namespace
@@ -2582,7 +3087,8 @@ bool app_ui_render(const AppSnapshot& snapshot) {
     case AppPage::GALLERY:
       break;
     case AppPage::NAS: {
-      renderNas(snapshot.nas, snapshot.wifi_connected, snapshot.nas_revision);
+      renderNas(snapshot.nas, snapshot.wifi_connected, snapshot.nas_revision,
+                snapshot.nas_page);
       break;
     }
     case AppPage::CAMERA:
