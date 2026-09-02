@@ -49,10 +49,12 @@ constexpr uint32_t kSensorPowerSettleMs = 1000;
 constexpr uint32_t kSensorWarmupMs = 1000;
 constexpr uint32_t kSensorRestartDelayMs = 250;
 constexpr uint32_t kPreviewStatsIntervalMs = 5000;
+constexpr uint32_t kPreviewFrameIntervalMs = 50;
 constexpr uint32_t kCameraXclkHz = 20000000;
 
 struct CameraRuntime {
     Settings settings;
+    SemaphoreHandle_t settings_mutex = nullptr;
     TaskHandle_t task = nullptr;
     SemaphoreHandle_t stopped = nullptr;
     volatile bool running = false;
@@ -63,6 +65,20 @@ struct CameraRuntime {
 };
 
 CameraRuntime runtime;
+
+Settings camera_settings_copy() {
+    Settings copy;
+    xSemaphoreTake(runtime.settings_mutex, portMAX_DELAY);
+    copy = runtime.settings;
+    xSemaphoreGive(runtime.settings_mutex);
+    return copy;
+}
+
+void camera_settings_store(const Settings& settings) {
+    xSemaphoreTake(runtime.settings_mutex, portMAX_DELAY);
+    runtime.settings = settings;
+    xSemaphoreGive(runtime.settings_mutex);
+}
 
 framesize_t configured_frame_size(const Settings& settings) {
     return settings.camera_resolution == 1 ? FRAMESIZE_QQVGA : FRAMESIZE_QVGA;
@@ -224,7 +240,7 @@ esp_err_t restart_sensor() {
     vTaskDelay(pdMS_TO_TICKS(kSensorRestartDelayMs));
     if (!runtime.running) return ESP_ERR_INVALID_STATE;
     ESP_LOGW(TAG, "restarting OV5640 after capture timeout");
-    return initialize_sensor(runtime.settings);
+    return initialize_sensor(camera_settings_copy());
 }
 
 void capture_task(void*) {
@@ -267,7 +283,9 @@ void capture_task(void*) {
             frame_count = 0;
             stats_started_ms = current_ms;
         }
-        taskYIELD();
+        // The panel cannot present more than roughly 30 FPS.  Cap capture at
+        // 20 FPS so core 0 is not busy-spinning when frames arrive quickly.
+        vTaskDelay(pdMS_TO_TICKS(kPreviewFrameIntervalMs));
     }
     xSemaphoreGive(runtime.stopped);
     vTaskDeleteWithCaps(nullptr);
@@ -275,16 +293,18 @@ void capture_task(void*) {
 }  // namespace
 
 esp_err_t camera_app_init(const Settings& settings) {
-    runtime.settings = settings;
+    runtime.settings_mutex = xSemaphoreCreateMutex();
     runtime.stopped = xSemaphoreCreateBinary();
-    return runtime.stopped ? ESP_OK : ESP_ERR_NO_MEM;
+    if (!runtime.settings_mutex || !runtime.stopped) return ESP_ERR_NO_MEM;
+    camera_settings_store(settings);
+    return ESP_OK;
 }
 
-void camera_app_set_settings(const Settings& settings) { runtime.settings = settings; }
+void camera_app_set_settings(const Settings& settings) { camera_settings_store(settings); }
 
 esp_err_t camera_app_start(const Settings& settings) {
     if (runtime.running) return ESP_OK;
-    runtime.settings = settings;
+    camera_settings_store(settings);
     if (!settings.camera_enabled) return ESP_ERR_INVALID_STATE;
     // Drain the completion signal from a previous preview session before a
     // new capture task is created.
@@ -322,7 +342,10 @@ void camera_app_stop() {
     if (runtime.task && runtime.stopped) {
         // esp_camera_fb_get() has a fixed four-second driver timeout. Never
         // deinitialize the driver underneath a capture task still using it.
-        xSemaphoreTake(runtime.stopped, pdMS_TO_TICKS(5000));
+        if (xSemaphoreTake(runtime.stopped, pdMS_TO_TICKS(6000)) != pdTRUE) {
+            ESP_LOGE(TAG, "camera task stop timed out; force-stopping worker");
+            vTaskDeleteWithCaps(runtime.task);
+        }
     }
     runtime.task = nullptr;
     if (runtime.initialized) {

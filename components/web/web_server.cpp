@@ -40,7 +40,7 @@ esp_err_t send_error(httpd_req_t* request, const char* status, const char* text)
 }
 
 bool authorized(httpd_req_t* request) {
-    AppSnapshot snapshot = app_snapshot_copy();
+    const Settings settings = app_settings_copy();
     char authorization[256] = {};
     if (httpd_req_get_hdr_value_str(request, "Authorization", authorization,
                                     sizeof(authorization)) == ESP_OK &&
@@ -53,18 +53,14 @@ bool authorized(httpd_req_t* request) {
             decoded[decoded_length] = '\0';
             char expected[96] = {};
             std::snprintf(expected, sizeof(expected), "CZZ:%s",
-                          snapshot.settings.wifi_admin_password);
+                          settings.wifi_admin_password);
             if (std::strcmp(reinterpret_cast<const char*>(decoded), expected) == 0) return true;
         }
     }
     char supplied[64] = {};
-    if (httpd_req_get_hdr_value_str(request, "X-Admin-Password", supplied, sizeof(supplied)) != ESP_OK) {
-        char query[256] = {};
-        if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
-            (httpd_query_key_value(query, "curPass", supplied, sizeof(supplied)) != ESP_OK &&
-             httpd_query_key_value(query, "password", supplied, sizeof(supplied)) != ESP_OK)) return false;
-    }
-    return std::strcmp(supplied, snapshot.settings.wifi_admin_password) == 0;
+    if (httpd_req_get_hdr_value_str(request, "X-Admin-Password", supplied,
+                                    sizeof(supplied)) != ESP_OK) return false;
+    return std::strcmp(supplied, settings.wifi_admin_password) == 0;
 }
 
 esp_err_t require_basic_auth(httpd_req_t* request) {
@@ -274,6 +270,8 @@ esp_err_t status_handler(httpd_req_t* request) {
     esp_littlefs_info("littlefs", &total, &used);
     // httpd has a deliberately small task stack. AppSnapshot is copied below,
     // so keep the JSON and escape work buffers out of that task's stack.
+    // HTTPD async mode is disabled in sdkconfig; handlers are serialized. If
+    // it is enabled, make these buffers request-local or guard them with a mutex.
     static char response[3072];
     size_t response_used = 0;
     static char escaped_ssid[67];
@@ -574,6 +572,8 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
     AppSnapshot state = app_snapshot_copy();
     char value[193] = {};
     bool is_authorized = authorized(request);
+    // Legacy /save forms carry the current password in their POST body, never
+    // in a URL query string (which can be retained by proxies and browser history).
     if (!is_authorized && has_form && form_value(form, "curPass", value, sizeof(value)))
         is_authorized = std::strcmp(value, state.settings.wifi_admin_password) == 0;
     if (!is_authorized) return send_error(request, "401 Unauthorized", "密码错误");

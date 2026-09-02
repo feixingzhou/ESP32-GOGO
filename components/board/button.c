@@ -34,6 +34,13 @@ static void button_task(void* context) {
     uint32_t press_started = 0;
     uint32_t first_tap_ended = 0;
     bool tap_pending = false;
+    // A wake from deep sleep may begin while the key is held.  Its release is
+    // not a new user gesture and must never be classified as a long press.
+    bool ignore_initial_release = stable == 0;
+    if (ignore_initial_release) {
+        atomic_store(&pressed_at_us, esp_timer_get_time());
+        atomic_store(&pressed, true);
+    }
 
     for (;;) {
         const int level = gpio_get_level(BOARD_BUTTON);
@@ -53,6 +60,11 @@ static void button_task(void* context) {
                 atomic_store(&pressed, true);
             } else {
                 atomic_store(&pressed, false);
+                if (ignore_initial_release) {
+                    ignore_initial_release = false;
+                    tap_pending = false;
+                    continue;
+                }
                 const uint32_t duration = current - press_started;
                 if (duration >= BOARD_BUTTON_VERY_LONG_MS) {
                     send_event(BUTTON_EVENT_VERY_LONG);

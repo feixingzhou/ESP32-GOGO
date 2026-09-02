@@ -47,6 +47,7 @@ std::atomic_bool device_info_received;
 std::atomic_uint32_t data_revision;
 SemaphoreHandle_t data_mutex;
 QueueHandle_t notification_queue;
+TaskHandle_t parser_task_handle;
 BmsData latest_data;
 JkFrameLayout frame_layout = JkFrameLayout::NEW_32S;
 uint8_t receive_buffer[700];
@@ -284,6 +285,21 @@ void host_task(void*) {
     nimble_port_run();
     nimble_port_freertos_deinit();
 }
+
+void cleanup_init_resources() {
+    if (parser_task_handle) {
+        vTaskDeleteWithCaps(parser_task_handle);
+        parser_task_handle = nullptr;
+    }
+    if (notification_queue) {
+        vQueueDelete(notification_queue);
+        notification_queue = nullptr;
+    }
+    if (data_mutex) {
+        vSemaphoreDelete(data_mutex);
+        data_mutex = nullptr;
+    }
+}
 }
 
 esp_err_t bms_ble_init(const char* prefix) {
@@ -292,13 +308,21 @@ esp_err_t bms_ble_init(const char* prefix) {
     data_mutex = xSemaphoreCreateMutex();
     if (!data_mutex) return ESP_ERR_NO_MEM;
     notification_queue = xQueueCreate(kNotificationQueueDepth, sizeof(NotificationChunk));
-    if (!notification_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreateWithCaps(notification_parser_task, "jk_parser", 4096,
-                            nullptr, 7, nullptr,
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+    if (!notification_queue) {
+        cleanup_init_resources();
         return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreateWithCaps(notification_parser_task, "jk_parser", 4096,
+                            nullptr, 7, &parser_task_handle,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        cleanup_init_resources();
+        return ESP_ERR_NO_MEM;
+    }
     const int result = nimble_port_init();
-    if (result) return ESP_FAIL;
+    if (result) {
+        cleanup_init_resources();
+        return ESP_FAIL;
+    }
     esp_log_level_set("NimBLE", ESP_LOG_WARN);
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;

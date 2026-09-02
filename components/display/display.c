@@ -250,15 +250,21 @@ esp_err_t display_wake(void) {
 
 esp_err_t display_clear(void) {
     if (!ready) return ESP_ERR_INVALID_STATE;
-    uint16_t* row = heap_caps_calloc(BOARD_LCD_WIDTH, sizeof(uint16_t),
-                                     MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (row == NULL) return ESP_ERR_NO_MEM;
+    enum { kClearRowsPerChunk = 32 };
+    uint16_t* chunk = heap_caps_calloc(BOARD_LCD_WIDTH * kClearRowsPerChunk,
+                                       sizeof(uint16_t),
+                                       MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (chunk == NULL) return ESP_ERR_NO_MEM;
     esp_err_t result = ESP_OK;
-    for (int y = 0; y < BOARD_LCD_HEIGHT && result == ESP_OK; ++y) {
+    for (int y = 0; y < BOARD_LCD_HEIGHT && result == ESP_OK;
+         y += kClearRowsPerChunk) {
+        const int remaining = BOARD_LCD_HEIGHT - y;
+        const int rows = remaining < kClearRowsPerChunk ? remaining : kClearRowsPerChunk;
         result = esp_lcd_panel_draw_bitmap(panel_handle, 0, y, BOARD_LCD_WIDTH,
-                                           y + 1, row);
+                                           y + rows, chunk);
     }
-    free(row);
+    if (result == ESP_OK) result = esp_lcd_panel_io_tx_param(io_handle, -1, NULL, 0);
+    free(chunk);
     return result;
 }
 

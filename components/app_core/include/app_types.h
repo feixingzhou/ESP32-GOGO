@@ -190,6 +190,7 @@ struct AppSnapshot {
 };
 
 AppSnapshot app_snapshot_copy();
+Settings app_settings_copy();
 void app_snapshot_update(const AppSnapshot& snapshot);
 void app_settings_request_update(const Settings& settings, bool network_changed = false);
 bool app_settings_take_pending(Settings& settings, bool& network_changed);

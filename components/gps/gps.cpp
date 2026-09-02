@@ -29,6 +29,8 @@ constexpr float kStationaryKmh = 1.5f;
 constexpr size_t kRxBufferSize = 4096;
 constexpr size_t kUartEventDepth = 20;
 constexpr size_t kReadChunkSize = 256;
+// A cold receiver can spend about 11 seconds probing supported baud rates.
+constexpr uint32_t kStopTimeoutMs = 13000;
 
 SemaphoreHandle_t mutex;
 SemaphoreHandle_t stopped_signal;
@@ -374,9 +376,16 @@ esp_err_t gps_start() {
 
 void gps_stop() {
     if (!running.exchange(false)) return;
-    if (xSemaphoreTake(stopped_signal, pdMS_TO_TICKS(2000)) != pdTRUE) {
-        ESP_LOGW(TAG, "GPS task stop timed out; keeping module powered");
-        return;
+    if (xSemaphoreTake(stopped_signal, pdMS_TO_TICKS(kStopTimeoutMs)) != pdTRUE) {
+        // Do not leave a task using the UART after the caller has disabled
+        // GPS.  This is an exceptional recovery path; normal shutdown is
+        // cooperative and signals stopped_signal above.
+        ESP_LOGE(TAG, "GPS task stop timed out; force-stopping worker");
+        TaskHandle_t worker = task_handle;
+        task_handle = nullptr;
+        if (worker) vTaskDeleteWithCaps(worker);
+        if (uart_is_driver_installed(BOARD_GPS_UART)) uart_driver_delete(BOARD_GPS_UART);
+        uart_queue = nullptr;
     }
     gpio_set_level(BOARD_GPS_EN, !BOARD_GPS_EN_ACTIVE_LEVEL);
 }

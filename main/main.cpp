@@ -85,6 +85,7 @@ bool wifi_session_saw_connection;
 uint32_t wifi_session_started_ms;
 uint32_t wifi_session_fetch_revision;
 uint32_t next_clock_wifi_refresh_ms;
+Settings pending_settings;
 
 AppPage clock_page();
 AppPage bms_page_id();
@@ -485,6 +486,7 @@ void enter_selected_app() {
     const esp_err_t result = module.start();
     if (result != ESP_OK) return;
     app_shell.enter(module.descriptor.id);
+    update_gps_lifecycle();
     render_current();
 }
 
@@ -814,10 +816,9 @@ extern "C" void app_main() {
         if (button_get_event(&button_event, 20)) handle_button(button_event);
         const uint32_t current_ms = now_ms();
 
-        Settings pending;
         bool network_settings_changed = false;
-        if (app_settings_take_pending(pending, network_settings_changed)) {
-            snapshot.settings = pending;
+        if (app_settings_take_pending(pending_settings, network_settings_changed)) {
+            snapshot.settings = pending_settings;
             nas_monitor_set_settings(snapshot.settings);
             camera_app_set_settings(snapshot.settings);
             if (!screen_asleep) display_set_brightness(snapshot.settings.brightness);
@@ -830,12 +831,21 @@ extern "C" void app_main() {
             ++ui_status_revision;
         }
 
-        snapshot.gps_revision = gps_state_revision();
-        snapshot.gps = gps_state_copy();
-        snapshot.weather_revision = weather_state_revision();
-        snapshot.nas_revision = nas_monitor_state_revision();
-        snapshot.nas = nas_monitor_state_copy();
-        snapshot.weather = weather_state_copy();
+        const uint32_t gps_revision = gps_state_revision();
+        if (gps_revision != snapshot.gps_revision) {
+            snapshot.gps = gps_state_copy();
+            snapshot.gps_revision = gps_revision;
+        }
+        const uint32_t weather_revision = weather_state_revision();
+        if (weather_revision != snapshot.weather_revision) {
+            snapshot.weather = weather_state_copy();
+            snapshot.weather_revision = weather_revision;
+        }
+        const uint32_t nas_revision = nas_monitor_state_revision();
+        if (nas_revision != snapshot.nas_revision) {
+            snapshot.nas = nas_monitor_state_copy();
+            snapshot.nas_revision = nas_revision;
+        }
         const bool next_wifi_connected = network_sta_connected();
         const bool next_ipv6_ready = network_sta_ipv6_ready();
         const bool next_ble_connected = bms_ble_connected();
@@ -866,8 +876,11 @@ extern "C" void app_main() {
         if (snapshot.wifi_connected && !wifi_was_connected) weather_request_refresh();
         wifi_was_connected = snapshot.wifi_connected;
         snapshot.ble_connected = next_ble_connected;
-        snapshot.bms_revision = bms_ble_data_revision();
-        bms_ble_data_copy(snapshot.bms);
+        const uint32_t bms_revision = bms_ble_data_revision();
+        if (bms_revision != snapshot.bms_revision) {
+            bms_ble_data_copy(snapshot.bms);
+            snapshot.bms_revision = bms_revision;
+        }
         if (app_shell.current() == AppId::BMS &&
             snapshot.bms_revision != last_history_bms_revision) {
             last_history_bms_revision = snapshot.bms_revision;

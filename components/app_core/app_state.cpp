@@ -8,15 +8,17 @@
 namespace {
 StaticSemaphore_t lock_storage;
 SemaphoreHandle_t lock = nullptr;
+portMUX_TYPE lock_init_guard = portMUX_INITIALIZER_UNLOCKED;
 AppSnapshot state;
 Settings pending_settings;
 bool settings_pending;
 bool pending_network_changed;
 
 void ensure_lock() {
-    if (lock == nullptr) {
-        lock = xSemaphoreCreateMutexStatic(&lock_storage);
-    }
+    if (lock != nullptr) return;
+    portENTER_CRITICAL(&lock_init_guard);
+    if (lock == nullptr) lock = xSemaphoreCreateMutexStatic(&lock_storage);
+    portEXIT_CRITICAL(&lock_init_guard);
 }
 }
 
@@ -24,6 +26,14 @@ AppSnapshot app_snapshot_copy() {
     ensure_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
     AppSnapshot copy = state;
+    xSemaphoreGive(lock);
+    return copy;
+}
+
+Settings app_settings_copy() {
+    ensure_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    Settings copy = state.settings;
     xSemaphoreGive(lock);
     return copy;
 }

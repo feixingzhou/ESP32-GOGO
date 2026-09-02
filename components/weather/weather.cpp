@@ -157,7 +157,9 @@ void weather_task(void*) {
         }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60000));
     }
-    task_handle = nullptr;
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    if (task_handle == xTaskGetCurrentTaskHandle()) task_handle = nullptr;
+    xSemaphoreGive(mutex);
     vTaskDeleteWithCaps(nullptr);
 }
 }
@@ -193,7 +195,7 @@ esp_err_t weather_init(const Settings& settings) {
     running = true;
     refresh_requested = true;
     return xTaskCreatePinnedToCoreWithCaps(
-               weather_task, "weather", 8192, nullptr, 5, &task_handle,
+               weather_task, "weather", 12288, nullptr, 5, &task_handle,
                tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS
                ? ESP_OK
                : ESP_ERR_NO_MEM;
@@ -210,7 +212,13 @@ void weather_set_location(double lat, double lon, const char* place) {
 
 void weather_request_refresh() {
     refresh_requested = true;
-    if (task_handle) xTaskNotifyGive(task_handle);
+    TaskHandle_t worker = nullptr;
+    if (mutex) {
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        worker = task_handle;
+        xSemaphoreGive(mutex);
+    }
+    if (worker) xTaskNotifyGive(worker);
 }
 
 WeatherState weather_state_copy() {
@@ -232,5 +240,12 @@ uint32_t weather_fetch_revision() {
 
 void weather_stop() {
     running = false;
-    if (task_handle) xTaskNotifyGive(task_handle);
+    TaskHandle_t worker = nullptr;
+    if (mutex) {
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        worker = task_handle;
+        task_handle = nullptr;
+        xSemaphoreGive(mutex);
+    }
+    if (worker) xTaskNotifyGive(worker);
 }

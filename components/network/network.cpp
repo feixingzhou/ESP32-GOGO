@@ -27,12 +27,14 @@ constexpr const char* TAG = "network";
 constexpr const char* kApSsidPrefix = "ESP-GOGO";
 constexpr const char* kApPassword = "12345678";
 constexpr const char* kWifiCountryCode = "CN";
+constexpr int64_t kStaConnectTimeoutUs = 20LL * 1000 * 1000;
 esp_netif_t* sta_netif;
 esp_netif_t* ap_netif;
 std::atomic_bool initialized;
 std::atomic_bool wifi_started;
 std::atomic_bool sta_connected;
 std::atomic_bool sta_connecting;
+std::atomic_int64_t sta_connect_started_us;
 std::atomic_bool ap_running;
 std::atomic_bool sta_enabled;
 std::atomic_bool sta_requested;
@@ -140,9 +142,16 @@ void schedule_reconnect();
 // esp_wifi_connect() is called again while the first attempt is still active,
 // so coalesce those requests here.
 esp_err_t connect_sta() {
-    if (!sta_enabled || sta_connected || sta_connecting.exchange(true)) {
-        return ESP_OK;
+    if (!sta_enabled || sta_connected) return ESP_OK;
+    if (sta_connecting.exchange(true)) {
+        const int64_t elapsed = esp_timer_get_time() - sta_connect_started_us.load();
+        if (elapsed < kStaConnectTimeoutUs) return ESP_OK;
+        // Some driver failure paths omit STA_DISCONNECTED.  Clear the stuck
+        // association before the reconnect timer attempts a fresh one.
+        ESP_LOGW(TAG, "STA association timed out; restarting attempt");
+        esp_wifi_disconnect();
     }
+    sta_connect_started_us = esp_timer_get_time();
     const esp_err_t result = esp_wifi_connect();
     if (result == ESP_OK || result == ESP_ERR_WIFI_STATE) {
         // ESP_ERR_WIFI_STATE means the driver was already associating; retain

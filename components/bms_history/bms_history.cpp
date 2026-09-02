@@ -35,6 +35,7 @@ constexpr size_t kUploadBatchRecords = 64;
 constexpr size_t kUploadBodyBytes = 16 * 1024;
 constexpr uint32_t kConnectRetryDelayMs = 5000;
 constexpr uint32_t kUploadProgressLogRecords = 512;
+constexpr uint32_t kUploadPersistEveryBatches = 8;
 // HTTPS certificate verification and the HTTP client execute on this worker's
 // call stack.  Keep headroom beyond the recorder's normal flash-only workload.
 constexpr uint32_t kHistoryTaskStackBytes = 12 * 1024;
@@ -428,10 +429,18 @@ bool upload_batch() {
 
     if (corrupt) dropped_records.fetch_add(corrupt);
     upload_cursor = batch_end;
-    const esp_err_t save_result = save_upload_state();
-    if (save_result != ESP_OK) {
-        ESP_LOGW(TAG, "save upload cursor: %s", esp_err_to_name(save_result));
-        return false;
+    // Cursor persistence is a checkpoint, not an acknowledgement protocol:
+    // after an unexpected reset the server may receive at most a few batches
+    // again, while NVS wear drops substantially during backlog recovery.
+    const bool upload_complete = batch_end == end;
+    const bool checkpoint = (batch_end / kUploadBatchRecords) %
+                            kUploadPersistEveryBatches == 0;
+    if (upload_complete || checkpoint) {
+        const esp_err_t save_result = save_upload_state();
+        if (save_result != ESP_OK) {
+            ESP_LOGW(TAG, "save upload cursor: %s", esp_err_to_name(save_result));
+            return false;
+        }
     }
     if (batch_end == end || cursor / kUploadProgressLogRecords !=
                             (batch_end - 1) / kUploadProgressLogRecords) {

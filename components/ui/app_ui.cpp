@@ -220,6 +220,8 @@ struct HomeUi {
   lv_obj_t* launcher = nullptr;
   lv_obj_t* launcherRow[3]{};
   lv_obj_t* launcherIcon[3]{};
+  uint8_t launcherIconAppId[3]{0xff, 0xff, 0xff};
+  uint16_t launcherIconColor[3]{};
   lv_obj_t* launcherName[3]{};
   lv_obj_t* launcherHint[3]{};
   uint16_t* mediaPixels = nullptr;
@@ -232,10 +234,21 @@ struct HomeUi {
 
 struct RainUi {
   lv_obj_t* screen = nullptr;
+  lv_obj_t* card[12]{};
   lv_obj_t* time[12]{};
   lv_obj_t* probability[12]{};
   lv_obj_t* amount[12]{};
 } rainUi;
+
+// Map an hourly precipitation amount (mm) to an intensity color.
+// Thresholds follow China's hourly rainfall-intensity classes.
+static lv_color_t rainIntensityColor(float mm) {
+  if (mm < 0.1f) return C_FAINT;   // 无雨 / 微量
+  if (mm <= 2.5f) return C_GREEN;  // 小雨
+  if (mm <= 8.0f) return C_YELLOW; // 中雨
+  if (mm <= 16.0f) return C_ORANGE;// 大雨
+  return C_RED;                    // 暴雨
+}
 
 struct InstrumentUi {
   lv_obj_t* screen = nullptr;
@@ -1011,6 +1024,7 @@ void createRainPage() {
     const int row = index / 3;
     lv_obj_t* card = createPanel(rainUi.screen, 8 + column * 76,
                                  47 + row * 65, 72, 59, 8);
+    rainUi.card[index] = card;
     rainUi.time[index] = createLabel(card, &lv_font_jkbms_12, C_DIM,
                                      4, 3, 64, LV_TEXT_ALIGN_CENTER);
     rainUi.probability[index] = createLabel(card, &lv_font_dashboard_metric_20,
@@ -1032,14 +1046,19 @@ void showRainPage(const ClockView& view) {
       lv_label_set_text(rainUi.time[index], "--:--");
       lv_label_set_text(rainUi.probability[index], "-");
       lv_label_set_text(rainUi.amount[index], "- mm");
+      lv_obj_set_style_text_color(rainUi.amount[index], C_DIM, 0);
       continue;
     }
     lv_label_set_text_fmt(rainUi.time[index], "%02d:00",
                           currentHour < 0 ? index : (currentHour + index) % 24);
     lv_label_set_text_fmt(rainUi.probability[index], "%u%%",
                           view.weatherRainProbability[index]);
-    lv_label_set_text_fmt(rainUi.amount[index], "%.1f mm",
-                          view.weatherRainMm[index]);
+    setLabelPrintf(rainUi.amount[index], "%.1f mm",
+                   view.weatherRainMm[index]);
+    const float rainMm = view.weatherRainMm[index];
+    const lv_color_t textColor = rainMm < 0.1f ? C_DIM
+                                                 : rainIntensityColor(rainMm);
+    lv_obj_set_style_text_color(rainUi.amount[index], textColor, 0);
   }
 }
 
@@ -1787,7 +1806,13 @@ void lvglUiShowClock(const ClockView& view) {
     lv_obj_set_style_bg_color(home.launcherRow[slot], selected ? C_CARD : C_CARD_ALT, 0);
     lv_obj_set_style_bg_opa(home.launcherRow[slot], selected ? LV_OPA_COVER : LV_OPA_30, 0);
     lv_obj_set_style_opa(home.launcherRow[slot], selected ? LV_OPA_COVER : LV_OPA_60, 0);
-    rebuildLauncherIcon(home.launcherIcon[slot], appId, color);
+    const uint16_t colorValue = lv_color_to_u16(color);
+    if (home.launcherIconAppId[slot] != appId ||
+        home.launcherIconColor[slot] != colorValue) {
+      rebuildLauncherIcon(home.launcherIcon[slot], appId, color);
+      home.launcherIconAppId[slot] = appId;
+      home.launcherIconColor[slot] = colorValue;
+    }
   }
   if (view.launcherVisible && home.launcherSelected != view.selectedAppIndex) {
     home.launcherSelected = view.selectedAppIndex;
