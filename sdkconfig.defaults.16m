@@ -1,5 +1,5 @@
-# ESP32-S3-WROOM 16 MB Flash variant.  The application layout is unchanged;
-# only LittleFS grows from 0x3E0000 to 0xBE0000.
+# ESP32-S3-WROOM 16 MB Flash variant. The 3.5 MB application and 512 KB BMS
+# history layout is unchanged; only LittleFS grows from 0x3E0000 to 0xBE0000.
 # CONFIG_ESPTOOLPY_FLASHSIZE_8MB is not set
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_16m.csv"

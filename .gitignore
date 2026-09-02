@@ -3,6 +3,8 @@
 /managed_components/
 /sdkconfig
 /sdkconfig.old
+/sdkconfig.16m
+/sdkconfig.16m.old
 /dependencies.lock
 /.vscode/settings.json
 *.pyc

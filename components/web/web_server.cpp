@@ -1,6 +1,7 @@
 #include "web_server.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstdio>
@@ -12,12 +13,14 @@
 
 #include "app_storage.h"
 #include "app_types.h"
+#include "bms_history.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_littlefs.h"
 #include "esp_wifi.h"
+#include "mbedtls/base64.h"
 #include "network.h"
 #include "web_page.h"
 
@@ -38,6 +41,22 @@ esp_err_t send_error(httpd_req_t* request, const char* status, const char* text)
 
 bool authorized(httpd_req_t* request) {
     AppSnapshot snapshot = app_snapshot_copy();
+    char authorization[256] = {};
+    if (httpd_req_get_hdr_value_str(request, "Authorization", authorization,
+                                    sizeof(authorization)) == ESP_OK &&
+        strncasecmp(authorization, "Basic ", 6) == 0) {
+        unsigned char decoded[128] = {};
+        size_t decoded_length = 0;
+        if (mbedtls_base64_decode(decoded, sizeof(decoded) - 1, &decoded_length,
+                                  reinterpret_cast<const unsigned char*>(authorization + 6),
+                                  std::strlen(authorization + 6)) == 0) {
+            decoded[decoded_length] = '\0';
+            char expected[96] = {};
+            std::snprintf(expected, sizeof(expected), "CZZ:%s",
+                          snapshot.settings.wifi_admin_password);
+            if (std::strcmp(reinterpret_cast<const char*>(decoded), expected) == 0) return true;
+        }
+    }
     char supplied[64] = {};
     if (httpd_req_get_hdr_value_str(request, "X-Admin-Password", supplied, sizeof(supplied)) != ESP_OK) {
         char query[256] = {};
@@ -46,6 +65,14 @@ bool authorized(httpd_req_t* request) {
              httpd_query_key_value(query, "password", supplied, sizeof(supplied)) != ESP_OK)) return false;
     }
     return std::strcmp(supplied, snapshot.settings.wifi_admin_password) == 0;
+}
+
+esp_err_t require_basic_auth(httpd_req_t* request) {
+    if (authorized(request)) return ESP_OK;
+    httpd_resp_set_status(request, "401 Unauthorized");
+    httpd_resp_set_type(request, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(request, "WWW-Authenticate", "Basic realm=\"GOGO 管理台\", charset=\"UTF-8\"");
+    return httpd_resp_sendstr(request, "需要管理密码");
 }
 
 bool safe_name(const char* name) {
@@ -98,13 +125,13 @@ bool url_decode(const char* encoded, char* decoded, size_t decoded_size) {
 bool query_value(const char* query, const char* key, char* value, size_t value_size) {
     // An SSID is at most 32 bytes over the air, but every UTF-8 byte may be
     // percent-encoded as three ASCII characters in form data.
-    char encoded[257] = {};
+    char encoded[769] = {};
     return query && httpd_query_key_value(query, key, encoded, sizeof(encoded)) == ESP_OK &&
            url_decode(encoded, value, value_size);
 }
 
 bool request_value(httpd_req_t* request, const char* key, char* value, size_t value_size) {
-    char query[512] = {};
+    char query[1024] = {};
     return httpd_req_get_url_query_str(request, query, sizeof(query)) == ESP_OK &&
            query_value(query, key, value, value_size);
 }
@@ -231,6 +258,7 @@ bool valid_r565(const char* path) {
 }
 
 esp_err_t index_handler(httpd_req_t* request) {
+    if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
     httpd_resp_set_type(request, "text/html; charset=utf-8");
     httpd_resp_set_hdr(request, "Cache-Control",
                        "no-store, no-cache, must-revalidate");
@@ -238,23 +266,31 @@ esp_err_t index_handler(httpd_req_t* request) {
 }
 
 esp_err_t status_handler(httpd_req_t* request) {
+    if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
     const AppSnapshot state = app_snapshot_copy();
+    const BmsHistoryStatus history = bms_history_status();
     size_t total = 0;
     size_t used = 0;
     esp_littlefs_info("littlefs", &total, &used);
     // httpd has a deliberately small task stack. AppSnapshot is copied below,
     // so keep the JSON and escape work buffers out of that task's stack.
-    static char response[2048];
+    static char response[3072];
     size_t response_used = 0;
     static char escaped_ssid[67];
     static char escaped_bms_name[67];
     static char escaped_nas_url[321];
     static char escaped_nas_user[65];
+    static char escaped_influx_url[321];
+    static char escaped_influx_org[129];
+    static char escaped_influx_bucket[129];
     json_escape(escaped_ssid, sizeof(escaped_ssid), network_sta_ssid());
     json_escape(escaped_bms_name, sizeof(escaped_bms_name),
                 state.settings.bms_name);
     json_escape(escaped_nas_url, sizeof(escaped_nas_url), state.settings.nas_url);
     json_escape(escaped_nas_user, sizeof(escaped_nas_user), state.settings.nas_username);
+    json_escape(escaped_influx_url, sizeof(escaped_influx_url), state.settings.influx_url);
+    json_escape(escaped_influx_org, sizeof(escaped_influx_org), state.settings.influx_org);
+    json_escape(escaped_influx_bucket, sizeof(escaped_influx_bucket), state.settings.influx_bucket);
     bool okay = append_format(response, sizeof(response), response_used,
         "{\"wifi\":%s,\"staConnected\":%s,\"staConfigured\":%s,"
         "\"staFailed\":false,\"ssid\":\"%s\",\"staIp\":\"%s\","
@@ -283,6 +319,10 @@ esp_err_t status_handler(httpd_req_t* request) {
         "\"bmsName\":\"%s\",\"brightness\":%u,\"rotation180\":%s,"
         "\"sleepSec\":%u,\"gpsHz\":%u,"
         "\"slideshowSec\":%u,\"nasUrl\":\"%s\",\"nasUser\":\"%s\","
+        "\"historyUploadEnabled\":%s,\"influxUrl\":\"%s\","
+        "\"influxOrg\":\"%s\",\"influxBucket\":\"%s\",\"influxTokenSet\":%s,"
+        "\"history\":{\"configured\":%s,\"uploading\":%s,\"failed\":%s,"
+        "\"stored\":%" PRIu32 ",\"pending\":%" PRIu32 ",\"dropped\":%" PRIu32 ",\"http\":%d},"
         "\"cameraEnabled\":%s,\"cameraResolution\":%u,\"cameraMirror\":%s,\"cameraFlip\":%s,\"ble\":%s,"
         "\"bms\":{\"valid\":%s,\"voltage\":%.2f,\"current\":%.2f,\"soc\":%u},"
         "\"gps\":{\"valid\":%s,\"speed\":%.1f,\"satellites\":%u,"
@@ -296,6 +336,14 @@ esp_err_t status_handler(httpd_req_t* request) {
         static_cast<unsigned>(state.settings.sleep_sec),
         state.settings.gps_update_hz,
         state.settings.slideshow_sec, escaped_nas_url, escaped_nas_user,
+        state.settings.history_upload_enabled ? "true" : "false",
+        escaped_influx_url, escaped_influx_org, escaped_influx_bucket,
+        state.settings.influx_token[0] ? "true" : "false",
+        history.configured ? "true" : "false",
+        history.uploading ? "true" : "false",
+        history.last_upload_failed ? "true" : "false",
+        history.stored_records, history.pending_records,
+        history.dropped_records, history.last_http_status,
         state.settings.camera_enabled ? "true" : "false",
         state.settings.camera_resolution,
         state.settings.camera_mirror ? "true" : "false",
@@ -360,6 +408,7 @@ esp_err_t upload_handler(httpd_req_t* request) {
 }
 
 esp_err_t storage_handler(httpd_req_t* request) {
+    if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
     size_t total = 0, used = 0;
     esp_littlefs_info("littlefs", &total, &used);
     char response[128];
@@ -372,6 +421,7 @@ esp_err_t storage_handler(httpd_req_t* request) {
 }
 
 esp_err_t list_handler(httpd_req_t* request) {
+    if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
     char directory[96];
     std::snprintf(directory, sizeof(directory), "%s/images", app_storage_mount_path());
     DIR* stream = opendir(directory);
@@ -433,6 +483,7 @@ esp_err_t rename_handler(httpd_req_t* request) {
 }
 
 esp_err_t wifi_scan_handler(httpd_req_t* request) {
+    if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
     log_scan_heap("before");
     // A previous interrupted scan may still own the driver's dynamic result
     // list. Release it before asking the driver for another allocation.
@@ -518,16 +569,17 @@ esp_err_t wifi_scan_handler(httpd_req_t* request) {
 }
 
 esp_err_t wifi_settings_handler(httpd_req_t* request) {
-    char form[512] = {};
+    char form[2048] = {};
     const bool has_form = std::strcmp(request->uri, "/save") == 0 && read_form(request, form, sizeof(form));
     AppSnapshot state = app_snapshot_copy();
-    char value[65] = {};
+    char value[193] = {};
     bool is_authorized = authorized(request);
     if (!is_authorized && has_form && form_value(form, "curPass", value, sizeof(value)))
         is_authorized = std::strcmp(value, state.settings.wifi_admin_password) == 0;
     if (!is_authorized) return send_error(request, "401 Unauthorized", "密码错误");
     const auto value_from_request = [&](const char* key) {
-        return request_value(request, key, value, sizeof(value)) || form_value(has_form ? form : nullptr, key, value, sizeof(value));
+        return form_value(has_form ? form : nullptr, key, value, sizeof(value)) ||
+               request_value(request, key, value, sizeof(value));
     };
     char requested_ssid[33] = {};
     char requested_password[65] = {};
@@ -592,6 +644,32 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
     if (value_from_request("cameraResolution")) state.settings.camera_resolution = std::atoi(value) == 1 ? 1 : 0;
     if (value_from_request("cameraMirror")) state.settings.camera_mirror = std::strcmp(value, "0") != 0;
     if (value_from_request("cameraFlip")) state.settings.camera_flip = std::strcmp(value, "0") != 0;
+    if (value_from_request("historyUploadEnabled"))
+        state.settings.history_upload_enabled = std::strcmp(value, "0") != 0;
+    if (value_from_request("influxUrl")) {
+        const bool has_http_scheme = std::strncmp(value, "http://", 7) == 0 ||
+                                     std::strncmp(value, "https://", 8) == 0;
+        if (value[0] && !has_http_scheme && std::strstr(value, "://") == nullptr) {
+            // A bare host is normally a public reverse-proxy hostname. Prefer
+            // HTTPS; users of an unencrypted LAN InfluxDB can explicitly type
+            // http:// instead.
+            const int written = std::snprintf(state.settings.influx_url,
+                                              sizeof(state.settings.influx_url),
+                                              "https://%s", value);
+            if (written < 0 || static_cast<size_t>(written) >=
+                                   sizeof(state.settings.influx_url)) {
+                return send_error(request, "400 Bad Request", "InfluxDB 地址过长");
+            }
+        } else {
+            strlcpy(state.settings.influx_url, value, sizeof(state.settings.influx_url));
+        }
+    }
+    if (value_from_request("influxOrg"))
+        strlcpy(state.settings.influx_org, value, sizeof(state.settings.influx_org));
+    if (value_from_request("influxBucket"))
+        strlcpy(state.settings.influx_bucket, value, sizeof(state.settings.influx_bucket));
+    if (value_from_request("influxToken") && value[0])
+        strlcpy(state.settings.influx_token, value, sizeof(state.settings.influx_token));
     if (value_from_request("adminPass") && std::strlen(value) >= 4)
         strlcpy(state.settings.wifi_admin_password, value, sizeof(state.settings.wifi_admin_password));
     const esp_err_t result = app_storage_save(state.settings);
@@ -607,7 +685,10 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
 esp_err_t web_server_start() {
     if (server) return ESP_OK;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.stack_size = 6144;
+    // The management page now serves several authenticated API endpoints.
+    // A browser opening the captive portal can request them in quick
+    // succession; 6 KiB is not enough for the HTTP handler call chain.
+    config.stack_size = 10240;
     config.max_uri_handlers = 20;
     ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "start server");
     const httpd_uri_t index = {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = nullptr};

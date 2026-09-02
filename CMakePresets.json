@@ -6,14 +6,15 @@
   },
   "configurePresets": [
     {
-      "name": "esp32s3-8m",
-      "displayName": "ESP32-S3 · 8MB",
-      "description": "4 MB application and 3.875 MB LittleFS",
+      "name": "esp32s3-16m",
+      "displayName": "ESP32-S3 - 16MB (Default)",
+      "description": "Default: 3.5 MB application, 512 KB BMS history and 11.875 MB LittleFS",
       "generator": "Ninja",
-      "binaryDir": "build",
+      "binaryDir": "build-16m",
       "cacheVariables": {
         "IDF_TARGET": "esp32s3",
-        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults"
+        "SDKCONFIG": "${sourceDir}/sdkconfig.16m",
+        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.defaults.16m"
       },
       "vendor": {
         "espressif/vscode-esp-idf": {
@@ -32,14 +33,14 @@
       }
     },
     {
-      "name": "esp32s3-16m",
-      "displayName": "ESP32-S3 · 16MB",
-      "description": "4 MB application and 11.875 MB LittleFS",
+      "name": "esp32s3-8m",
+      "displayName": "ESP32-S3 · 8MB",
+      "description": "3.5 MB application, 512 KB BMS history and 3.875 MB LittleFS",
       "generator": "Ninja",
-      "binaryDir": "build-16m",
+      "binaryDir": "build-8m",
       "cacheVariables": {
         "IDF_TARGET": "esp32s3",
-        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.defaults.16m"
+        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults"
       },
       "vendor": {
         "espressif/vscode-esp-idf": {
@@ -60,12 +61,12 @@
   ],
   "buildPresets": [
     {
-      "name": "esp32s3-8m-build",
-      "configurePreset": "esp32s3-8m"
-    },
-    {
       "name": "esp32s3-16m-build",
       "configurePreset": "esp32s3-16m"
+    },
+    {
+      "name": "esp32s3-8m-build",
+      "configurePreset": "esp32s3-8m"
     }
   ]
 }

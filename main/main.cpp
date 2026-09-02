@@ -13,6 +13,7 @@
 #include "app_types.h"
 #include "app_ui.h"
 #include "bms_ble.h"
+#include "bms_history.h"
 #include "board_config.h"
 #include "board_power.h"
 #include "button.h"
@@ -50,6 +51,7 @@ constexpr uint16_t kSlideshowOptions[] = {5, 10, 20, 30, 60};
 constexpr uint32_t kClockWifiRefreshMs = 30 * 60 * 1000UL;
 constexpr uint32_t kClockWifiMinSessionMs = 15000;
 constexpr uint32_t kClockWifiMaxSessionMs = 60000;
+constexpr uint32_t kClockWifiHistoryMaxSessionMs = 5 * 60 * 1000UL;
 
 AppSnapshot snapshot;
 AppShell app_shell;
@@ -67,6 +69,7 @@ uint32_t last_rendered_nas_revision;
 uint32_t ui_status_revision;
 uint32_t last_rendered_status_revision;
 uint32_t last_bms_request_ms;
+uint32_t last_history_bms_revision;
 bool boot_location_acquired;
 bool bms_info_request_sent;
 bool bms_status_request_sent;
@@ -228,6 +231,7 @@ void sync_web_server() {
 }
 
 void stop_wifi_session() {
+    bms_history_end_upload_window();
     if (!wifi_session_active) return;
     wifi_session_active = false;
     wifi_session_saw_connection = false;
@@ -250,11 +254,13 @@ void request_clock_wifi_refresh(uint32_t current_ms) {
     wifi_session_started_ms = current_ms;
     wifi_session_saw_connection = false;
     wifi_session_active = true;
+    bms_history_begin_upload_window();
     weather_request_refresh();
     const esp_err_t result = network_set_sta_active(
         true, NetworkStaPowerSave::MIN_MODEM);
     if (result != ESP_OK) {
         ESP_LOGW(TAG, "start clock Wi-Fi session: %s", esp_err_to_name(result));
+        bms_history_end_upload_window();
         wifi_session_active = false;
         next_clock_wifi_refresh_ms = current_ms + kClockWifiRefreshMs;
         return;
@@ -269,9 +275,11 @@ void update_wireless_lifecycle(uint32_t current_ms) {
     if (policy == AppNetworkPolicy::CONTINUOUS) {
         if (!wifi_session_active && snapshot.settings.wifi_enabled) {
             wifi_session_active = true;
+            bms_history_begin_upload_window();
             const esp_err_t result = network_set_sta_active(
                 true, NetworkStaPowerSave::NONE);
             if (result != ESP_OK) {
+                bms_history_end_upload_window();
                 wifi_session_active = false;
                 ESP_LOGW(TAG, "start NAS STA session: %s", esp_err_to_name(result));
             }
@@ -295,10 +303,13 @@ void update_wireless_lifecycle(uint32_t current_ms) {
     const bool weather_attempt_finished = wifi_session_saw_connection &&
         weather_fetch_revision() != wifi_session_fetch_revision;
     const bool time_synchronized = network_time_synchronized();
+    const bool history_needs_network = bms_history_should_keep_network();
     const uint32_t elapsed = current_ms - wifi_session_started_ms;
-    if ((weather_attempt_finished && time_synchronized &&
-         elapsed >= kClockWifiMinSessionMs) ||
-        elapsed >= kClockWifiMaxSessionMs) {
+    const uint32_t maximum_session = history_needs_network
+        ? kClockWifiHistoryMaxSessionMs : kClockWifiMaxSessionMs;
+    if ((!history_needs_network && weather_attempt_finished &&
+         time_synchronized && elapsed >= kClockWifiMinSessionMs) ||
+        elapsed >= maximum_session) {
         stop_wifi_session();
         next_clock_wifi_refresh_ms = current_ms + kClockWifiRefreshMs;
         ESP_LOGI(TAG, "clock Wi-Fi refresh window finished");
@@ -355,6 +366,7 @@ esp_err_t start_bms_module() {
     bms_page = 0;
     bms_info_request_sent = false;
     bms_status_request_sent = false;
+    last_history_bms_revision = bms_ble_data_revision();
     bms_ble_start();
     const esp_err_t gps_result = gps_start();
     if (gps_result != ESP_OK) {
@@ -396,9 +408,11 @@ esp_err_t start_nas_module() {
     nas_page_index = 0;
     if (snapshot.settings.wifi_enabled) {
         wifi_session_active = true;
+        bms_history_begin_upload_window();
         const esp_err_t result = network_set_sta_active(
             true, NetworkStaPowerSave::NONE);
         if (result != ESP_OK) {
+            bms_history_end_upload_window();
             wifi_session_active = false;
             ESP_LOGW(TAG, "start NAS STA session: %s", esp_err_to_name(result));
         }
@@ -410,6 +424,7 @@ esp_err_t start_nas_module() {
 
 void stop_nas_module(AppStopReason) {
     nas_monitor_set_active(false);
+    bms_history_end_upload_window();
     // The AP is user-owned. Leave the STA association intact and let the
     // clock module decide when its next bounded refresh window begins.
     wifi_session_active = false;
@@ -543,6 +558,9 @@ void enter_sleep() {
     weather_stop();
     bms_ble_stop();
     gps_stop();
+    if (!bms_history_flush(2000)) {
+        ESP_LOGW(TAG, "BMS history flush timed out before sleep");
+    }
     network_stop();
     display_prepare_deep_sleep();
     ESP_ERROR_CHECK(board_power_prepare_deep_sleep());
@@ -704,6 +722,14 @@ void update_camera_module(uint32_t current_ms) {
 extern "C" void app_main() {
     setenv("TZ", "CST-8", 1);
     tzset();
+    // Keep the serial console useful on a daily basis. Driver-level Wi-Fi,
+    // certificate and routine weather messages are noisy but add no value once
+    // the system is configured; component warnings/errors remain visible.
+    esp_log_level_set("wifi", ESP_LOG_WARN);
+    esp_log_level_set("esp_netif_handlers", ESP_LOG_WARN);
+    esp_log_level_set("esp_netif_lwip", ESP_LOG_WARN);
+    esp_log_level_set("esp-x509-crt-bundle", ESP_LOG_WARN);
+    esp_log_level_set("weather", ESP_LOG_WARN);
     const board_boot_info_t boot = board_power_init();
     ESP_LOGI(TAG, "native ESP-IDF boot; wake causes=0x%" PRIx32, boot.wakeup_causes);
 
@@ -721,6 +747,7 @@ extern "C" void app_main() {
     esp_err_t result = network_init(snapshot.settings);
     if (result != ESP_OK) ESP_LOGW(TAG, "network init: %s", esp_err_to_name(result));
     else apply_network_settings();
+    ESP_ERROR_CHECK(bms_history_init(snapshot.settings));
     ESP_ERROR_CHECK(weather_init(snapshot.settings));
     ESP_ERROR_CHECK(nas_monitor_init(snapshot.settings));
 
@@ -753,6 +780,7 @@ extern "C" void app_main() {
             gps_set_update_rate(snapshot.settings.gps_update_hz);
             weather_set_location(snapshot.settings.latitude, snapshot.settings.longitude,
                                  snapshot.settings.district);
+            bms_history_set_settings(snapshot.settings);
             if (network_settings_changed) apply_network_settings();
             ++ui_status_revision;
         }
@@ -795,6 +823,11 @@ extern "C" void app_main() {
         snapshot.ble_connected = next_ble_connected;
         snapshot.bms_revision = bms_ble_data_revision();
         bms_ble_data_copy(snapshot.bms);
+        if (app_shell.current() == AppId::BMS &&
+            snapshot.bms_revision != last_history_bms_revision) {
+            last_history_bms_revision = snapshot.bms_revision;
+            bms_history_record(snapshot.bms);
+        }
 
         if (!boot_location_acquired && snapshot.gps.has_fix) {
             boot_location_acquired = true;

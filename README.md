@@ -9,7 +9,7 @@ ESP32-S3 的便携式信息终端框架，采用原生 ESP-IDF 与 LVGL 构建�
 | 应用 | 用途 | 主要依赖 |
 |---|---|---|
 | 天气时钟 | 时间、天气、位置与天气指标 | Wi-Fi、SNTP、GPS、HTTP |
-| JK BMS 仪表 | 电池、单体、温度与 GPS 信息 | ESP-NimBLE Central、UART GPS |
+| JK BMS 仪表 | 电池、单体、温度、GPS 与离线历史记录 | ESP-NimBLE Central、UART GPS、InfluxDB |
 | UGOS Monitor | CPU、内存、CPU 温度、`eth0` 网速与六个卷占用率 | Wi-Fi、WSS、LVGL |
 | 相册 | LittleFS 中的 R565 图片播放 | LittleFS、LVGL |
 | 设置 | 屏幕、Wi-Fi、热点、NAS 与设备参数 | NVS、Web 管理 |
@@ -22,6 +22,7 @@ NAS 应用与独立采集端 [ESP32-NAS-Monitor](https://github.com/feixingzhou/
 components/   ESP-IDF 业务与平台组件
   app_core/     应用描述、切换、共享状态与生命周期基础
   bms_ble/      JK BMS BLE Central 客户端
+  bms_history/  512 KiB BMS 循环记录与 InfluxDB 补传
   display/      ST7789、LVGL 显示服务
   gallery/      LittleFS 相册
   gps/          NMEA GPS 服务
@@ -100,7 +101,7 @@ idf.py build
 idf.py -p COMx flash monitor
 ```
 
-默认分区表面向 8MB Flash。`flash` 会同时写入由 `data/` 生成的 LittleFS 镜像。日常仅改 C/C++ 代码时可用 `idf.py -p COMx app-flash`；修改图片、字体或分区表后请完整 `flash`。
+默认分区表面向 8MB Flash。APP 为 3.5 MiB，另有独立的 512 KiB `bmslog` 循环记录分区；`flash` 会同时写入由 `data/` 生成的 LittleFS 镜像。日常仅改 C/C++ 代码时可用 `idf.py -p COMx app-flash`；本次修改了分区表，首次升级必须完整执行 `flash`，不能只执行 `app-flash`。
 
 热点名为 `ESP-GOGO-XXXXXX`，后缀为设备 SoftAP MAC 的后六位；热点密码为 `12345678`。Web 管理初始密码为 `admin8888`。
 
@@ -117,7 +118,7 @@ idf.py -p COMx flash monitor
 
 Wi-Fi、NAS、显示和其他用户设置保存在每块设备自己的 NVS 分区，因此多块板互不共享配置。普通刷写应用不会清除它们；`erase_flash` 或擦除 NVS 分区会恢复默认配置。当前 NVS 未启用加密，请不要提交真实账号密码。
 
-更多细节见 [快速参考](docs/quick-reference.md)、[迁移状态](docs/migration-status.md) 与 [MIT License](LICENSE)。
+更多细节见 [BMS 历史接入 Home Assistant](docs/home-assistant-bms-history.md)、[快速参考](docs/quick-reference.md)、[迁移状态](docs/migration-status.md) 与 [MIT License](LICENSE)。
 
 ## 开发计划
 

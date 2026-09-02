@@ -6,6 +6,7 @@
 |---|---|---|
 | 显示 | `esp_lcd`、ST7789、LVGL | `components/display`、`components/ui` |
 | BLE | ESP-NimBLE Central/Observer | `components/bms_ble` |
+| BMS 历史 | 512 KiB 原始 Flash 循环记录、InfluxDB v2 写入 | `components/bms_history` |
 | Wi-Fi | `esp_wifi` STA/AP/APSTA、Modem-sleep | `components/network` |
 | Web | `esp_http_server` | `components/web` |
 | 设置/文件 | NVS、LittleFS | `components/storage` |
@@ -37,7 +38,8 @@ python tool/image/convert_image_to_r565.py input.png data/images/output.r565
 | 分区 | 大小 | 用途 |
 |---|---:|---|
 | NVS | 24 KiB | 设置和天气缓存 |
-| factory | 4 MiB | 应用 |
+| factory | 3.5 MiB | 应用 |
+| bmslog | 512 KiB | JK BMS 历史循环记录 |
 | LittleFS | 3968 KiB | 图片和天气素材 |
 | coredump | 64 KiB | 崩溃转储 |
 
@@ -63,9 +65,9 @@ python tool/image/convert_image_to_r565.py input.png data/images/output.r565
 
 命名空间：`bmsmon`。
 
-`sleepSec`、`bmsName`、`bright`、`rot180`、`gpsHz`、`wifiPass`、`staSsid0..4`、`staPass0..4`、`wifiCnt`、`wifiLast`、`wifiOn`、`apOn`、`slideSec`、`locValid`、`locLat`、`locLon`、`locDistrict`、`wxValid`、`wxTemp`、`wxFeel`、`wxHum`、`wxCode`、`wxUpdated`、`wxHrCount`、`wxHourly`。
+`sleepSec`、`bmsName`、`bright`、`rot180`、`gpsHz`、`wifiPass`、`staSsid0..4`、`staPass0..4`、`wifiCnt`、`wifiLast`、`wifiOn`、`apOn`、`slideSec`、`locValid`、`locLat`、`locLon`、`locDistrict`、天气缓存键、NAS/相机键、`histOn`、`histUrl`、`histOrg`、`histBucket`、`histToken`。
 
-当前 `cfgVer=4`。v4 最多保存 5 组路由器账号；v3 及更旧版本的 `staSsid`/`staPass` 会自动迁入第 1 组，且第 1 组仍回写到旧键便于回退固件。断线后使用 Wi-Fi/BLE 共存友好的默认主动扫描参数：优先重连 `wifiLast` 指向的上次成功网络，它不可见时改选 RSSI 最强的已保存网络。v3 新增的 180° 显示旋转键为 `rot180`；天气补充缓存键为 `wxHrHum`、`wxWind`、`wxGust`、`wxPress`、`wxVis`、`wxWindDir`、`wxCloud`。
+当前 `cfgVer=8`。v4 最多保存 5 组路由器账号；v6 增加 NAS，v7 增加相机，v8 增加 BMS 历史上传配置。旧版设置会逐级保留并自动迁移。断线后优先重连 `wifiLast` 指向的上次成功网络，它不可见时改选 RSSI 最强的已保存网络。
 
 ## 休眠与唤醒
 
@@ -75,7 +77,7 @@ GPIO21 使用 EXT0 低电平唤醒。代码最多等待按键释放 2 秒；仍�
 
 ### 功耗优化建议
 
-当前 BMS 页不会再关闭 Wi-Fi；BLE 通知回调只入队，JK 拼帧与解析在独立任务进行。Wi-Fi 支持 STA/AP/APSTA、退避重连、IPv4/IPv6 状态、RSSI、SNTP 和 `WIFI_PS_MIN_MODEM`。实机阶段建议测量三组电流：正常显示、熄屏联网、深度休眠。若要求更低的待机功耗，可进一步：
+当前 BMS 仪表会关闭 STA，按收到的有效 JK 状态帧写入本地历史；退出后再联网批量补传。BLE 通知回调只入队，JK 拼帧与解析在独立任务进行。Wi-Fi 支持 STA/AP/APSTA、退避重连、IPv4/IPv6 状态、RSSI、SNTP 和 `WIFI_PS_MIN_MODEM`。实机阶段建议测量三组电流：正常显示、熄屏联网、深度休眠。若要求更低的待机功耗，可进一步：
 
 1. 给 LCD 和 GPS 增加可控负载开关，避免模块静态漏电。
 2. 不需要 Web/天气时默认关闭 Wi-Fi；需要联网时再开启。

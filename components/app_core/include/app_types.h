@@ -57,6 +57,11 @@ struct Settings {
     uint8_t camera_resolution = 0;
     bool camera_mirror = false;
     bool camera_flip = false;
+    bool history_upload_enabled = false;
+    char influx_url[160] = {};
+    char influx_org[64] = {};
+    char influx_bucket[64] = "gogo";
+    char influx_token[192] = {};
 };
 
 struct BmsData {
