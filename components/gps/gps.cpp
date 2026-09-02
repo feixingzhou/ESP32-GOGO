@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <sys/time.h>
 
 #include "board_config.h"
@@ -141,7 +142,13 @@ void sync_time(const char* utc, const char* date) {
         tv.tv_usec += (*p - '0') * scale;
         scale /= 10;
     }
-    settimeofday(&tv, nullptr);
+    // RMC arrives every fix cycle (up to 10 Hz). Stepping the clock on every
+    // sentence fights SNTP and needlessly perturbs timers, so only correct
+    // the system time when the drift exceeds two seconds.
+    const time_t current = std::time(nullptr);
+    const int64_t drift = static_cast<int64_t>(tv.tv_sec) -
+                          static_cast<int64_t>(current);
+    if (drift > 2 || drift < -2) settimeofday(&tv, nullptr);
 }
 
 void apply_rate() {

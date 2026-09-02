@@ -7,6 +7,7 @@
 #include <strings.h>
 
 #include "display.h"
+#include "app_storage.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
@@ -31,13 +32,17 @@ bool is_r565(const char* name) {
 
 void scan() {
     file_count = 0;
-    DIR* directory = opendir("/littlefs/images");
+    char directory_path[96];
+    std::snprintf(directory_path, sizeof(directory_path), "%s/images",
+                  app_storage_mount_path());
+    const size_t prefix_length = std::strlen(directory_path) + 1;  // + '/'
+    DIR* directory = opendir(directory_path);
     if (!directory) return;
     while (dirent* entry = readdir(directory)) {
         if (entry->d_type == DT_DIR || !is_r565(entry->d_name) || file_count >= kMaxImages) continue;
-        if (std::strlen(entry->d_name) > sizeof(files[0]) - sizeof("/littlefs/images/")) continue;
-        strlcpy(files[file_count], "/littlefs/images/", sizeof(files[0]));
-        strlcat(files[file_count], entry->d_name, sizeof(files[0]));
+        if (prefix_length + std::strlen(entry->d_name) >= sizeof(files[0])) continue;
+        std::snprintf(files[file_count], sizeof(files[0]), "%s/%s",
+                      directory_path, entry->d_name);
         ++file_count;
     }
     closedir(directory);
@@ -97,6 +102,10 @@ esp_err_t gallery_enter(uint16_t seconds) {
 
 void gallery_exit() {
     active = false;
+    // Release the 150 KB PSRAM canvas so the camera and other modules can
+    // reuse it; the next gallery session allocates it lazily again.
+    heap_caps_free(image_pixels);
+    image_pixels = nullptr;
     display_resume_ui();
 }
 

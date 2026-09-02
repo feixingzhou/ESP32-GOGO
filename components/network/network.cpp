@@ -25,7 +25,7 @@
 namespace {
 constexpr const char* TAG = "network";
 constexpr const char* kApSsidPrefix = "ESP-GOGO";
-constexpr const char* kApPassword = "12345678";
+constexpr const char* kDefaultApPassword = "12345678";
 constexpr const char* kWifiCountryCode = "CN";
 constexpr int64_t kStaConnectTimeoutUs = 20LL * 1000 * 1000;
 esp_netif_t* sta_netif;
@@ -54,6 +54,7 @@ char sta_ip[16] = "0.0.0.0";
 char sta_ipv6[46] = "::";
 char ap_ip[16] = "0.0.0.0";
 char sta_ssid[33] = "";
+char ap_password[65] = "12345678";
 
 wifi_ps_type_t wifi_power_save(NetworkStaPowerSave value) {
     switch (value) {
@@ -302,7 +303,7 @@ esp_err_t configure_ap() {
     make_ap_ssid(ap_ssid);
     strlcpy(reinterpret_cast<char*>(config.ap.ssid), ap_ssid,
             sizeof(config.ap.ssid));
-    strlcpy(reinterpret_cast<char*>(config.ap.password), kApPassword,
+    strlcpy(reinterpret_cast<char*>(config.ap.password), ap_password,
             sizeof(config.ap.password));
     config.ap.ssid_len = std::strlen(ap_ssid);
     config.ap.channel = 1;
@@ -469,6 +470,11 @@ esp_err_t network_apply(const Settings& settings) {
 
     sta_user_enabled = settings.wifi_enabled;
     ap_user_enabled = settings.wifi_ap_enabled;
+    // WPA2 requires at least 8 characters; shorter input keeps the previous
+    // password rather than leaving the SoftAP in a state the driver rejects.
+    if (std::strlen(settings.wifi_ap_password) >= 8) {
+        strlcpy(ap_password, settings.wifi_ap_password, sizeof(ap_password));
+    }
     return apply_radio_state(profiles_changed, NetworkStaPowerSave::MIN_MODEM);
 }
 
@@ -515,3 +521,10 @@ const char* network_sta_ssid() { return sta_ssid; }
 uint8_t network_active_profile() { return active_profile.load(); }
 uint8_t network_last_success_profile() { return last_success_profile.load(); }
 const char* network_ap_ip() { return ap_ip; }
+const char* network_ap_ssid() {
+    // The SSID is derived deterministically from the SoftAP MAC, so it can be
+    // answered on demand even before the AP has been configured.
+    static char ssid[33];
+    make_ap_ssid(ssid);
+    return ssid;
+}

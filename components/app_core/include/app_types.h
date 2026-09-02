@@ -21,7 +21,11 @@ struct Settings {
     uint8_t brightness = 100;
     bool display_rotation_180 = false;
     uint8_t gps_update_hz = 10;
+    char admin_username[32] = "admin";
     char wifi_admin_password[64] = "admin8888";
+    // WPA2 requires 8-63 characters. Shorter input is rejected on apply and
+    // the previous password stays in effect.
+    char wifi_ap_password[65] = "12345678";
     WifiProfile wifi_profiles[APP_WIFI_PROFILE_COUNT] = {};
     uint8_t wifi_profile_count = 0;
     uint8_t wifi_last_success_index = 0;

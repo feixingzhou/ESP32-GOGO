@@ -51,9 +51,9 @@ bool authorized(httpd_req_t* request) {
                                   reinterpret_cast<const unsigned char*>(authorization + 6),
                                   std::strlen(authorization + 6)) == 0) {
             decoded[decoded_length] = '\0';
-            char expected[96] = {};
-            std::snprintf(expected, sizeof(expected), "CZZ:%s",
-                          settings.wifi_admin_password);
+            char expected[128] = {};
+            std::snprintf(expected, sizeof(expected), "%s:%s",
+                          settings.admin_username, settings.wifi_admin_password);
             if (std::strcmp(reinterpret_cast<const char*>(decoded), expected) == 0) return true;
         }
     }
@@ -281,7 +281,9 @@ esp_err_t status_handler(httpd_req_t* request) {
     static char escaped_influx_url[321];
     static char escaped_influx_org[129];
     static char escaped_influx_bucket[129];
+    static char escaped_ap_ssid[67];
     json_escape(escaped_ssid, sizeof(escaped_ssid), network_sta_ssid());
+    json_escape(escaped_ap_ssid, sizeof(escaped_ap_ssid), network_ap_ssid());
     json_escape(escaped_bms_name, sizeof(escaped_bms_name),
                 state.settings.bms_name);
     json_escape(escaped_nas_url, sizeof(escaped_nas_url), state.settings.nas_url);
@@ -312,10 +314,10 @@ esp_err_t status_handler(httpd_req_t* request) {
             index == network_active_profile() ? "true" : "false");
     }
     okay = okay && append_format(response, sizeof(response), response_used,
-        "],\"ap\":%s,\"apSsid\":\"JKBMS-SETUP\",\"apIp\":\"%s\","
+        "],\"ap\":%s,\"apSsid\":\"%s\",\"apIp\":\"%s\","
         "\"free\":%u,\"wifiEnabled\":%s,\"apEnabled\":%s,"
         "\"bmsName\":\"%s\",\"brightness\":%u,\"rotation180\":%s,"
-        "\"sleepSec\":%u,\"gpsHz\":%u,"
+        "\"sleepSec\":%u,\"screenSleepSec\":%u,\"gpsHz\":%u,"
         "\"slideshowSec\":%u,\"nasUrl\":\"%s\",\"nasUser\":\"%s\","
         "\"historyUploadEnabled\":%s,\"influxUrl\":\"%s\","
         "\"influxOrg\":\"%s\",\"influxBucket\":\"%s\",\"influxTokenSet\":%s,"
@@ -325,13 +327,14 @@ esp_err_t status_handler(httpd_req_t* request) {
         "\"bms\":{\"valid\":%s,\"voltage\":%.2f,\"current\":%.2f,\"soc\":%u},"
         "\"gps\":{\"valid\":%s,\"speed\":%.1f,\"satellites\":%u,"
         "\"latitude\":%.7f,\"longitude\":%.7f}}",
-        network_ap_running() ? "true" : "false", network_ap_ip(),
+        network_ap_running() ? "true" : "false", escaped_ap_ssid, network_ap_ip(),
         static_cast<unsigned>(total >= used ? total - used : 0),
         state.settings.wifi_enabled ? "true" : "false",
         state.settings.wifi_ap_enabled ? "true" : "false",
         escaped_bms_name, state.settings.brightness,
         state.settings.display_rotation_180 ? "true" : "false",
         static_cast<unsigned>(state.settings.sleep_sec),
+        static_cast<unsigned>(state.settings.screen_sleep_sec),
         state.settings.gps_update_hz,
         state.settings.slideshow_sec, escaped_nas_url, escaped_nas_user,
         state.settings.history_upload_enabled ? "true" : "false",
@@ -409,11 +412,13 @@ esp_err_t storage_handler(httpd_req_t* request) {
     if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
     size_t total = 0, used = 0;
     esp_littlefs_info("littlefs", &total, &used);
-    char response[128];
+    char response[192];
+    char escaped_ssid[67];
+    json_escape(escaped_ssid, sizeof(escaped_ssid), network_ap_ssid());
     std::snprintf(response, sizeof(response),
-                  "{\"total\":%u,\"used\":%u,\"free\":%u,\"ssid\":\"JKBMS-SETUP\",\"ip\":\"%s\"}",
+                  "{\"total\":%u,\"used\":%u,\"free\":%u,\"ssid\":\"%s\",\"ip\":\"%s\"}",
                   static_cast<unsigned>(total), static_cast<unsigned>(used),
-                  static_cast<unsigned>(total - used), network_ap_ip());
+                  static_cast<unsigned>(total - used), escaped_ssid, network_ap_ip());
     httpd_resp_set_type(request, "application/json");
     return httpd_resp_sendstr(request, response);
 }
@@ -673,6 +678,15 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
         strlcpy(state.settings.influx_token, value, sizeof(state.settings.influx_token));
     if (value_from_request("adminPass") && std::strlen(value) >= 4)
         strlcpy(state.settings.wifi_admin_password, value, sizeof(state.settings.wifi_admin_password));
+    if (value_from_request("adminUser") && value[0])
+        strlcpy(state.settings.admin_username, value, sizeof(state.settings.admin_username));
+    if (value_from_request("apPass") && value[0]) {
+        if (std::strlen(value) < 8) {
+            return send_error(request, "400 Bad Request", "热点密码至少 8 位");
+        }
+        strlcpy(state.settings.wifi_ap_password, value, sizeof(state.settings.wifi_ap_password));
+        network_settings_changed = true;
+    }
     const esp_err_t result = app_storage_save(state.settings);
     if (result != ESP_OK) return send_error(request, "500 Internal Server Error", "配置保存失败");
     // Commit the runtime copy before sending the response. If a client drops

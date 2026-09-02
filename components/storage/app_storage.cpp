@@ -92,8 +92,18 @@ esp_err_t app_storage_load(Settings& value) {
         loaded.gps_update_hz != 5 && loaded.gps_update_hz != 10) loaded.gps_update_hz = 10;
     get_string(handle, "wifiPass", loaded.wifi_admin_password);
     if (loaded.wifi_admin_password[0] == '\0') std::strcpy(loaded.wifi_admin_password, "admin8888");
+    get_string(handle, "admUser", loaded.admin_username);
+    if (loaded.admin_username[0] == '\0') std::strcpy(loaded.admin_username, "admin");
+    get_string(handle, "apPass", loaded.wifi_ap_password);
+    if (std::strlen(loaded.wifi_ap_password) < 8) std::strcpy(loaded.wifi_ap_password, "12345678");
     if (version >= 4) {
-        for (size_t index = 0; index < APP_WIFI_PROFILE_COUNT; ++index) {
+        // wifiCnt records how many slots were actually written; slots beyond
+        // it are always empty strings and can be skipped.
+        uint8_t stored_profiles = APP_WIFI_PROFILE_COUNT;
+        nvs_get_u8(handle, "wifiCnt", &stored_profiles);
+        const size_t scan_slots = std::min<size_t>(stored_profiles,
+                                                   APP_WIFI_PROFILE_COUNT);
+        for (size_t index = 0; index < scan_slots; ++index) {
             char ssid_key[16];
             char pass_key[16];
             std::snprintf(ssid_key, sizeof(ssid_key), "staSsid%u",
@@ -203,6 +213,8 @@ esp_err_t app_storage_save(const Settings& value) {
     SAVE(nvs_set_i8(handle, "rot180", value.display_rotation_180));
     SAVE(nvs_set_u8(handle, "gpsHz", value.gps_update_hz));
     SAVE(set_string(handle, "wifiPass", value.wifi_admin_password));
+    SAVE(set_string(handle, "admUser", value.admin_username));
+    SAVE(set_string(handle, "apPass", value.wifi_ap_password));
     const uint8_t profile_count = std::min<uint8_t>(
         value.wifi_profile_count,
         static_cast<uint8_t>(APP_WIFI_PROFILE_COUNT));

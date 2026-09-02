@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32-GOGO 代码质量审查报告</title>
+<style>
+  :root {
+    --bg: #0f1420; --panel: #171e2e; --panel2: #1d2638; --border: #2a3650;
+    --text: #e6ecf5; --muted: #93a1b8; --accent: #5b9dff;
+    --good: #3fca8b; --warn: #f0b34a; --bad: #ef6161; --info: #8f7bff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.65; padding: 32px 20px; }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 26px; margin-bottom: 4px; }
+  h2 { font-size: 20px; margin: 36px 0 14px; padding-left: 10px; border-left: 4px solid var(--accent); }
+  h3 { font-size: 16px; margin: 20px 0 8px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .metric { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; text-align: center; }
+  .metric .num { font-size: 26px; font-weight: 700; }
+  .metric .lbl { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 10px 0; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; background: var(--panel2); }
+  tr:hover td { background: rgba(91,157,255,.05); }
+  code { background: #0a0e18; border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; font-family: Consolas, "Courier New", monospace; font-size: 12.5px; color: #9fd0ff; }
+  .tag { display: inline-block; padding: 2px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .t-high { background: rgba(239,97,97,.15); color: var(--bad); border: 1px solid rgba(239,97,97,.4); }
+  .t-mid  { background: rgba(240,179,74,.13); color: var(--warn); border: 1px solid rgba(240,179,74,.4); }
+  .t-low  { background: rgba(91,157,255,.12); color: var(--accent); border: 1px solid rgba(91,157,255,.4); }
+  .t-good { background: rgba(63,202,139,.13); color: var(--good); border: 1px solid rgba(63,202,139,.4); }
+  .bar-wrap { background: #0a0e18; border-radius: 6px; height: 10px; overflow: hidden; margin-top: 6px; }
+  .bar { height: 100%; border-radius: 6px; }
+  .score-row { display: flex; align-items: center; gap: 14px; margin: 10px 0; }
+  .score-row .name { width: 120px; color: var(--muted); font-size: 13px; flex-shrink: 0; }
+  .score-row .val { width: 44px; text-align: right; font-weight: 700; font-size: 14px; flex-shrink: 0; }
+  .score-row .bar-wrap { flex: 1; margin-top: 0; }
+  ul { padding-left: 22px; }
+  li { margin: 5px 0; font-size: 14px; }
+  .file { color: #9fd0ff; font-family: Consolas, monospace; font-size: 12.5px; }
+  .big-score { text-align: center; padding: 26px; }
+  .big-score .n { font-size: 56px; font-weight: 800; color: var(--good); }
+  .big-score .d { color: var(--muted); }
+  .note { color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>ESP32-GOGO 代码质量审查报告</h1>
+<div class="sub">审查日期：2026-09-02 ｜ 范围：main/ + components/（15 个组件，约 9,700 行，不含字体/生成资产/managed_components）｜ 审查方式：全量人工逐文件审查</div>
+
+<div class="card big-score">
+  <div class="n">82<span style="font-size:24px;color:var(--muted)">/100</span></div>
+  <div class="d">总体评价：<b style="color:var(--text)">良好</b> —— 架构清晰、并发纪律严谨、注释质量高；主要扣分项在<b>安全配置</b>与<b>个别组件风格/技术债</b></div>
+</div>
+
+<h2>一、项目概况</h2>
+<div class="grid">
+  <div class="metric"><div class="num">9,706</div><div class="lbl">代码行数（C/C++）</div></div>
+  <div class="metric"><div class="num">15</div><div class="lbl">功能组件</div></div>
+  <div class="metric"><div class="num">44</div><div class="lbl">源文件</div></div>
+  <div class="metric"><div class="num">6</div><div class="lbl">FreeRTOS 常驻任务</div></div>
+  <div class="metric"><div class="num">1</div><div class="lbl">单元测试文件</div></div>
+  <div class="metric"><div class="num">0</div><div class="lbl">TODO/FIXME 遗留</div></div>
+</div>
+
+<h2>二、分项评分</h2>
+<div class="card">
+  <div class="score-row"><span class="name">架构设计</span><div class="bar-wrap"><div class="bar" style="width:92%;background:var(--good)"></div></div><span class="val" style="color:var(--good)">92</span></div>
+  <div class="score-row"><span class="name">并发与线程安全</span><div class="bar-wrap"><div class="bar" style="width:90%;background:var(--good)"></div></div><span class="val" style="color:var(--good)">90</span></div>
+  <div class="score-row"><span class="name">错误处理</span><div class="bar-wrap"><div class="bar" style="width:88%;background:var(--good)"></div></div><span class="val" style="color:var(--good)">88</span></div>
+  <div class="score-row"><span class="name">资源/内存管理</span><div class="bar-wrap"><div class="bar" style="width:85%;background:var(--good)"></div></div><span class="val" style="color:var(--good)">85</span></div>
+  <div class="score-row"><span class="name">可读性与注释</span><div class="bar-wrap"><div class="bar" style="width:84%;background:var(--good)"></div></div><span class="val" style="color:var(--good)">84</span></div>
+  <div class="score-row"><span class="name">健壮性/防御编程</span><div class="bar-wrap"><div class="bar" style="width:82%;background:var(--good)"></div></div><span class="val" style="color:var(--good)">82</span></div>
+  <div class="score-row"><span class="name">可维护性</span><div class="bar-wrap"><div class="bar" style="width:72%;background:var(--warn)"></div></div><span class="val" style="color:var(--warn)">72</span></div>
+  <div class="score-row"><span class="name">安全性</span><div class="bar-wrap"><div class="bar" style="width:55%;background:var(--bad)"></div></div><span class="val" style="color:var(--bad)">55</span></div>
+  <div class="score-row"><span class="name">测试覆盖</span><div class="bar-wrap"><div class="bar" style="width:30%;background:var(--bad)"></div></div><span class="val" style="color:var(--bad)">30</span></div>
+</div>
+
+<h2>三、做得好的地方 ✅</h2>
+<div class="card">
+<table>
+  <tr><th style="width:180px">亮点</th><th>说明</th></tr>
+  <tr><td><span class="tag t-good">表驱动架构</span></td><td><span class="file">main.cpp</span> 的 <code>AppModule</code> 表 + <code>AppShell</code> 导航：6 个应用的 page/start/stop/update/button/render 全部注册式管理，新增应用只需加一行表项，开闭原则执行到位</td></tr>
+  <tr><td><span class="tag t-good">并发纪律</span></td><td>全项目统一的「互斥锁保护状态 + atomic revision 计数」发布-订阅模式（gps/weather/nas/bms），UI 只在 revision 变化时重绘，避免无效刷新；<code>app_state.cpp</code> 的锁惰性初始化还用了 critical section 防竞态</td></tr>
+  <tr><td><span class="tag t-good">注释质量</span></td><td>注释解释「为什么」而非「是什么」：Wi-Fi 连接竞态（network.cpp:140）、PSRAM DMA 直传（display.c:100）、HTTPD 任务栈限制（web_server.cpp:271）、OV5640 XCLK 历史问题（camera_app.cpp:122）——都是踩过坑后留下的高价值记录</td></tr>
+  <tr><td><span class="tag t-good">数据可靠性</span></td><td><span class="file">bms_history.cpp</span> 环形日志：扇区头 magic+CRC、记录级 CRC16、掉电扫描恢复、上传游标 NVS checkpoint 兼顾磨损均衡，设计成熟度接近产品级</td></tr>
+  <tr><td><span class="tag t-good">防御性编程</span></td><td>字符串操作全程 <code>snprintf/strlcpy</code>；R565 上传做尺寸/魔数/长度三重校验；<code>safe_name()</code> 防路径穿越；表单大小限制；NVS 设置 v1→v8 版本迁移链完整</td></tr>
+  <tr><td><span class="tag t-good">错误路径清理</span></td><td><code>camera_app_start()</code> 每个失败分支都对称释放缓冲区/关电源/恢复 LVGL；<code>bms_ble_init()</code> 失败走 <code>cleanup_init_resources()</code>；无内存泄漏路径</td></tr>
+  <tr><td><span class="tag t-good">任务生命周期</span></td><td>GPS/Camera 任务均为「协作式停止 + 信号量确认 + 超时强制删除兜底」，且明确注释了为什么不能在任务存活时 deinit 驱动</td></tr>
+</table>
+</div>
+
+<h2>四、发现的问题 🔍</h2>
+
+<h3>4.1 高优先级（建议尽快处理）</h3>
+<div class="card">
+<table>
+  <tr><th style="width:60px">级别</th><th style="width:210px">位置</th><th>问题与建议</th></tr>
+  <tr>
+    <td><span class="tag t-high">高</span></td>
+    <td><span class="file">web_server.cpp:315, 414</span></td>
+    <td><b>Bug：状态接口返回错误的 AP SSID。</b>两处硬编码 <code>"JKBMS-SETUP"</code>，但 <span class="file">network.cpp</span> 实际生成的 SSID 是 <code>ESP-GOGO-XXXXXX</code>（项目改名遗留）。用户在网页看到的热点名与实际不符。<b>修复：</b>由 network 组件暴露 <code>network_ap_ssid()</code> 接口统一取值</td>
+  </tr>
+  <tr>
+    <td><span class="tag t-high">高</span></td>
+    <td><span class="file">web_server.cpp:55</span></td>
+    <td><b>硬编码管理台用户名 <code>"CZZ"</code></b>（个人姓名缩写写死在固件里）。且 Basic Auth 跑在明文 HTTP 上，密码 Base64 等同明文；<code>strcmp</code> 比较密码存在理论上的时序侧信道。局域网玩具项目可接受，但建议：① 用户名也纳入 Settings；② 至少在文档中声明「仅限可信局域网」</td>
+  </tr>
+  <tr>
+    <td><span class="tag t-high">高</span></td>
+    <td><span class="file">network.cpp:28</span><br><span class="file">app_types.h:24</span></td>
+    <td><b>弱默认凭据：</b>AP 密码硬编码 <code>"12345678"</code>（8 位纯数字，WPA2 最低要求），管理台默认密码 <code>"admin8888"</code>。任何扫到热点的人都可尝试进入管理台改 Wi-Fi/InfluxDB 配置。建议：AP 密码改为可配置项，首次启动强制修改管理密码，或至少派生自 MAC（如 SSID 那样）</td>
+  </tr>
+</table>
+</div>
+
+<h3>4.2 中优先级（影响可维护性/健壮性）</h3>
+<div class="card">
+<table>
+  <tr><th style="width:60px">级别</th><th style="width:210px">位置</th><th>问题与建议</th></tr>
+  <tr>
+    <td><span class="tag t-mid">中</span></td>
+    <td><span class="file">nas_monitor.cpp</span>（全文）</td>
+    <td><b>风格严重不一致：</b>97 行代码压缩成单行堆砌（如 91 行的 worker 函数一整行约 700 字符），无空行、无注释密度、声明挤在一行——与项目其它文件的专业风格格格不入，明显是后期快速并入的。这是全项目<b>可读性最差的文件</b>，建议按项目风格重排（逻辑本身没问题）</td>
+  </tr>
+  <tr>
+    <td><span class="tag t-mid">中</span></td>
+    <td><span class="file">nas_monitor.cpp:26-48</span></td>
+    <td><code>normalize_uri()</code> 协议归一化逻辑绕：先按前缀分支拼接，再用 <code>destination + (strncmp(...)?6:5)</code> 魔法偏移找 '/' 决定是否补路径，<code>strncat</code> 手工算剩余长度——这类边界算术最易出 off-by-one。建议重写为「解析 scheme → host/path 分离 → 重组」三步直白写法</td>
+  </tr>
+  <tr>
+    <td><span class="tag t-mid">中</span></td>
+    <td><span class="file">app_ui.cpp</span>（3,039 行）</td>
+    <td><b>巨型文件 + 宏别名技术债：</b>顶部 <code>#define ClockView LegacyClockView</code> 等 4 个别名说明 UI 层经历过一次数据模型迁移但收尾不彻底；单文件 3000+ 行含 9 个页面的渲染。建议按页面拆分为 <code>ui_clock.cpp / ui_bms.cpp / ui_nas.cpp</code> 等，并消除 Legacy 别名</td>
+  </tr>
+  <tr>
+    <td><span class="tag t-mid">中</span></td>
+    <td><span class="file">main.cpp</span>（914 行）</td>
+    <td>30+ 个文件级全局变量（wifi_session_*、last_rendered_*、bms_*_sent），主循环职责偏重（网络设置应用、快照聚合、休眠判定全在一个 for 循环里）。结构尚清晰，但继续膨胀应考虑把 Wi-Fi session 管理下沉到 network 组件</td>
+  </tr>
+  <tr>
+    <td><span class="tag t-mid">中</span></td>
+    <td><span class="file">web_server.cpp:275-291</span></td>
+    <td><code>status_handler</code> 依赖 7 个 <code>static</code> 缓冲区，正确性完全建立在「httpd async 关闭、handler 串行执行」这一 sdkconfig 假设上（有注释说明，好）。但一旦有人打开 async 模式即刻数据错乱。建议加一行 <code>static_assert</code> 或 <code>#if CONFIG_HTTPD_WS_ASYNC</code> 编译期护栏</td>
+  </tr>
+  <tr>
+    <td><span class="tag t-mid">中</span></td>
+    <td><span class="file">敏感信息存储</span></td>
+    <td>Wi-Fi 密码、NAS 密码、InfluxDB token、管理台密码全部<b>明文存 NVS</b>。ESP32-S3  flash 默认不加密，物理接触者可读出全部凭据。若设备会离开可控环境，建议启用 flash encryption + NVS encryption；纯家用可接受但应在 README 声明</td>
+  </tr>
+</table>
+</div>
+
+<h3>4.3 低优先级（瑕疵/建议）</h3>
+<div class="card">
+<table>
+  <tr><th style="width:60px">级别</th><th style="width:210px">位置</th><th>问题与建议</th></tr>
+  <tr><td><span class="tag t-low">低</span></td><td><span class="file">gallery.cpp:34,39</span></td><td>硬编码路径 <code>"/littlefs/images"</code>，而 web_server 用的是 <code>app_storage_mount_path()</code>——同一挂载点两种取法，改挂载点时 gallery 会漏改</td></tr>
+  <tr><td><span class="tag t-low">低</span></td><td><span class="file">app_storage.cpp:221</span></td><td>保存时写入 <code>wifiCnt</code> 键，但加载路径从不读它（靠遍历非空 SSID 重建 count）——死键，留着无妨但造成「读写不对称」的困惑</td></tr>
+  <tr><td><span class="tag t-low">低</span></td><td><span class="file">weather.cpp:84</span></td><td><code>if (lat == 0 && lon == 0) return false;</code> 把赤道与本初子午线交点（几内亚湾）当无效坐标——对中国用户无实际影响，属于可接受的简化</td></tr>
+  <tr><td><span class="tag t-low">低</span></td><td><span class="file">web_server.cpp:43</span></td><td><code>authorized()</code> 每个请求都 <code>app_settings_copy()</code>（含 mutex + 约 1KB 结构体拷贝），仅为了取密码。低频管理接口可接受；若以后加高频 API 建议缓存密码副本</td></tr>
+  <tr><td><span class="tag t-low">低</span></td><td><span class="file">gallery.cpp:25,61-64</span></td><td><code>image_pixels</code>（150KB PSRAM）首次使用后永不释放。作为单例缓存是合理设计，但退出相册后这部分内存对相机等功能不可复用——建议注释说明意图，或在 gallery_exit 释放</td></tr>
+  <tr><td><span class="tag t-low">低</span></td><td><span class="file">gps.cpp:199</span></td><td>每条 RMC 语句都 <code>settimeofday()</code>（10Hz 下每秒 10 次）。有 GPS fix 时与 SNTP 双时间源并存，虽通常一致，但建议只在偏差异超过阈值（如 2s）时才设置</td></tr>
+  <tr><td><span class="tag t-low">低</span></td><td><span class="file">bms_history.cpp:198-212</span></td><td><code>prepare_sector()</code> 先擦后写头，擦写之间掉电丢失整扇区（4KB ≈ 203 条记录）。环形日志的固有取舍，可接受，提请注意</td></tr>
+</table>
+</div>
+
+<h2>五、测试覆盖评估</h2>
+<div class="card">
+<p style="font-size:14px">仅 <span class="file">bms_protocol/test/test_jk_protocol.cpp</span> 一个测试文件（111 行）——恰好覆盖了全项目<b>最该测</b>的协议解析器，方向正确。但以下高价值目标仍无测试：</p>
+<ul>
+  <li><b>jk_protocol 的 NW 帧分支</b>（parse_nw）——现有测试主要覆盖 JK BLE 帧</li>
+  <li><b>web_server 的纯函数</b>：<code>url_decode / json_escape / safe_name / upsert_wifi_profile / remove_wifi_profile</code> 都是无硬件依赖的可移植逻辑，host 侧即可单测（尤其 remove 的索引重排边界）</li>
+  <li><b>bms_history 的环形日志数学</b>：record_offset / 世代回绕 / 游标追赶逻辑，可用 host 模拟分区测试</li>
+  <li><b>nas_monitor::normalize_uri</b>：分支多、边界脆，是单测性价比最高的函数</li>
+</ul>
+</div>
+
+<h2>六、行动建议（按优先级）</h2>
+<div class="card">
+<table>
+  <tr><th style="width:50px">#</th><th>行动</th><th style="width:120px">预期收益</th></tr>
+  <tr><td>1</td><td>修复 web_server 硬编码 <code>JKBMS-SETUP</code>，从 network 组件取真实 AP SSID</td><td>消除实际 Bug</td></tr>
+  <tr><td>2</td><td>AP 密码 / 管理台密码可配置化，移除 <code>CZZ</code> 硬编码用户名</td><td>安全 baseline</td></tr>
+  <tr><td>3</td><td>按项目风格重排 <span class="file">nas_monitor.cpp</span>，并重写 <code>normalize_uri()</code></td><td>可维护性</td></tr>
+  <tr><td>4</td><td>拆分 <span class="file">app_ui.cpp</span>（按页面），消除 Legacy 宏别名</td><td>技术债清零</td></tr>
+  <tr><td>5</td><td>为 web_server 纯函数 + normalize_uri + jk NW 帧补 host 侧单测</td><td>回归防护</td></tr>
+  <tr><td>6</td><td>README 增加「安全模型」章节：明文 HTTP/NVS 凭据的适用边界</td><td>风险透明</td></tr>
+</table>
+</div>
+
+<h2>七、结论</h2>
+<div class="card">
+<p style="font-size:14px">这是一份<b>高于业余项目平均水准</b>的固件代码：架构有设计感（表驱动模块、revision 发布订阅、环形日志），注释沉淀了大量真实调试经验，并发与资源管理纪律在嵌入式项目里属于优秀水平。主要短板集中在三点：<b>① 安全配置的硬编码与弱默认值；② nas_monitor 的风格坍缩与 app_ui 的体量失控；③ 测试几乎空白</b>。三项均可低成本修复，修复后代码库可达到「可移交他人维护」的成熟度。</p>
+</div>
+
+<p class="note" style="margin-top:24px;text-align:center">ESP32-GOGO 代码质量审查 ｜ 2026-09-02 ｜ 审查范围不含 managed_components 与生成字体文件</p>
+</div>
+</body>
+</html>

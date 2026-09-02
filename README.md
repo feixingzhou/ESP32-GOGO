@@ -103,7 +103,7 @@ idf.py -p COMx flash monitor
 
 默认分区表面向 8MB Flash。APP 为 3.5 MiB，另有独立的 512 KiB `bmslog` 循环记录分区；`flash` 会同时写入由 `data/` 生成的 LittleFS 镜像。日常仅改 C/C++ 代码时可用 `idf.py -p COMx app-flash`；本次修改了分区表，首次升级必须完整执行 `flash`，不能只执行 `app-flash`。
 
-热点名为 `ESP-GOGO-XXXXXX`，后缀为设备 SoftAP MAC 的后六位；热点密码为 `12345678`。Web 管理初始密码为 `admin8888`。
+热点名为 `ESP-GOGO-XXXXXX`，后缀为设备 SoftAP MAC 的后六位；热点默认密码为 `12345678`（可在网页修改）。Web 管理初始用户名 `admin`、密码 `admin8888`。
 
 ## 操作
 
@@ -112,11 +112,23 @@ idf.py -p COMx flash monitor
 - 设置应用：短按选择/修改，长按进入或退出编辑；双击可保存并退出。
 - 相册应用：短按下一张，长按重新扫描图片，双击返回主页。
 - NAS 应用：短按切换概览、系统趋势和存储页面；双击返回主页。
-- 超长按进入深度休眠；自动休眠默认 300 秒。
+- 超长按进入深度休眠；自动关机默认 300 秒。
 
 ## 配置与安全
 
-Wi-Fi、NAS、显示和其他用户设置保存在每块设备自己的 NVS 分区，因此多块板互不共享配置。普通刷写应用不会清除它们；`erase_flash` 或擦除 NVS 分区会恢复默认配置。当前 NVS 未启用加密，请不要提交真实账号密码。
+Wi-Fi、NAS、显示和其他用户设置保存在每块设备自己的 NVS 分区，因此多块板互不共享配置。普通刷写应用不会清除它们；`erase_flash` 或擦除 NVS 分区会恢复默认配置。
+
+### 安全模型（适用边界）
+
+本设备的安全设计面向**可信家庭局域网**，请勿暴露到公网或不可信网络：
+
+- **Web 管理台为明文 HTTP + Basic Auth**。用户名密码经 Base64 编码传输，等同明文，同网段抓包可见。默认用户名 `admin`、密码 `admin8888`，首次配置后请立即在「管理与安全」页修改。
+- **配置热点默认密码 `12345678`**，可在「网络连接」页修改（WPA2 要求 8-63 位）。
+- **全部凭据明文存于 NVS**（Wi-Fi 密码、NAS 账号、InfluxDB Token、管理台密码）。当前未启用 Flash 加密 / NVS 加密，物理接触设备者可读出全部凭据，请避免提交重要账号。
+- 管理台所有写操作（保存配置、上传/删除图片）都需要管理密码；Wi-Fi 扫描与状态查询同样需要认证。
+- InfluxDB 上传与天气请求使用 HTTPS（证书束校验）；NAS 监控支持 WSS。
+
+如需更高安全等级，可在 `sdkconfig` 启用 Flash Encryption 与 Secure Boot，但这会改变烧录流程，请先在备用板上验证。
 
 更多细节见 [BMS 历史接入 Home Assistant](docs/home-assistant-bms-history.md)、[快速参考](docs/quick-reference.md)、[迁移状态](docs/migration-status.md) 与 [MIT License](LICENSE)。
 

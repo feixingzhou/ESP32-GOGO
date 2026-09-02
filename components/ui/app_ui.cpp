@@ -34,7 +34,7 @@ LV_FONT_DECLARE(lv_font_dashboard_small_10)
 LV_FONT_DECLARE(lv_font_dashboard_micro_7)
 LV_IMAGE_DECLARE(lv_image_dashboard_humidity);
 
-struct LegacyClockView {
+struct ClockView {
   bool valid = false;
   char timeText[8] = "--:--";
   char secondsText[4] = "--";
@@ -69,7 +69,7 @@ struct LegacyClockView {
   bool gpsActive = false;
 };
 
-struct LegacyBmsData {
+struct UiBmsData {
   bool valid = false;
   float totalVoltage = 0.0f;
   float current = 0.0f;
@@ -90,7 +90,7 @@ struct LegacyBmsData {
   uint32_t faultCode = 0;
 };
 
-struct LegacyGpsState {
+struct UiGpsState {
   bool valid = false;
   bool speedValid = false;
   bool detailsValid = false;
@@ -106,16 +106,11 @@ struct LegacyGpsState {
   double longitude = 0.0;
 };
 
-struct LegacySettingsMenuItem {
+struct SettingsMenuItem {
   const char* label;
   const char* value;
   bool action;
 };
-
-#define ClockView LegacyClockView
-#define BmsData LegacyBmsData
-#define GpsState LegacyGpsState
-#define SettingsMenuItem LegacySettingsMenuItem
 
 namespace {
 
@@ -133,10 +128,10 @@ uint32_t millis() {
 }
 
 bool runtimeWifiConnected = false;
-GpsState runtimeGps;
+UiGpsState runtimeGps;
 
 bool wifiStaConnected() { return runtimeWifiConnected; }
-const GpsState& gpsGetState() { return runtimeGps; }
+const UiGpsState& gpsGetState() { return runtimeGps; }
 
 constexpr int16_t SCREEN_W = 240;
 constexpr int16_t SCREEN_H = 320;
@@ -1287,7 +1282,7 @@ void addLegacyPageDots(lv_obj_t* parent, uint8_t selected) {
   }
 }
 
-lv_obj_t* createLegacyHeader(lv_obj_t* screen, const char* title,
+lv_obj_t* createPageHeader(lv_obj_t* screen, const char* title,
                              const lv_font_t* titleFont, lv_color_t titleColor,
                              const char* rightText) {
   iconPart(screen, 7, 7, 5, 5, C_GREEN);
@@ -1393,7 +1388,7 @@ void drawBmsChart(bool valid) {
 void createBms() {
   if (bmsUi.screen) return;
   bmsUi.screen = createScreen();
-  bmsUi.headerStatus = createLegacyHeader(bmsUi.screen, "JK-BMS",
+  bmsUi.headerStatus = createPageHeader(bmsUi.screen, "JK-BMS",
                                            &lv_font_montserrat_12, C_WHITE,
                                            "");
   bmsUi.statusWifi = createLabel(bmsUi.screen, &lv_font_montserrat_10,
@@ -1517,12 +1512,12 @@ void createBms() {
   updateBmsSocBar(false, 0);
 }
 
-bool hasRemainingCapacity(const BmsData& data) {
+bool hasRemainingCapacity(const UiBmsData& data) {
   return data.remainingCapacity > 0 && data.remainingCapacity <= 2000000UL &&
          data.soc <= 100;
 }
 
-void formatRemainingCapacity(const BmsData& data, char* output, size_t size) {
+void formatRemainingCapacity(const UiBmsData& data, char* output, size_t size) {
   if (!hasRemainingCapacity(data)) {
     snprintf(output, size, "--.-");
     return;
@@ -1531,7 +1526,7 @@ void formatRemainingCapacity(const BmsData& data, char* output, size_t size) {
   snprintf(output, size, ampHours >= 100.0f ? "%.0f" : "%.1f", ampHours);
 }
 
-bool formatChargeEta(const BmsData& data, char* output, size_t size) {
+bool formatChargeEta(const UiBmsData& data, char* output, size_t size) {
   if (data.current <= 0.05f || data.soc == 0 || data.soc >= 100 ||
       !hasRemainingCapacity(data)) {
     snprintf(output, size, "--:--");
@@ -1553,7 +1548,7 @@ bool formatChargeEta(const BmsData& data, char* output, size_t size) {
   return true;
 }
 
-void drawCellBattery(const BmsData* data) {
+void drawCellBattery(const UiBmsData* data) {
   if (!cellsUi.batteryPixels) return;
   fillCanvas(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
              rgb565(0, 16, 0));
@@ -1606,7 +1601,7 @@ void drawCellBattery(const BmsData* data) {
 void createCells() {
   if (cellsUi.screen) return;
   cellsUi.screen = createScreen();
-  cellsUi.count = createLegacyHeader(cellsUi.screen, "电芯电压",
+  cellsUi.count = createPageHeader(cellsUi.screen, "电芯电压",
                                       &lv_font_jkbms_12, C_GREEN, "-S");
   lv_obj_add_flag(cellsUi.count, LV_OBJ_FLAG_HIDDEN);
   for (uint8_t i = 0; i < 24; ++i) {
@@ -1820,7 +1815,7 @@ void lvglUiShowClock(const ClockView& view) {
   }
 }
 
-void lvglUiShowInstrument(const BmsData* data, const GpsState& gps,
+void lvglUiShowInstrument(const UiBmsData* data, const UiGpsState& gps,
                           uint32_t bmsRevision) {
   if (!ready) return;
   createInstrument();
@@ -1873,7 +1868,7 @@ void lvglUiShowInstrument(const BmsData* data, const GpsState& gps,
   }
 }
 
-void lvglUiShowBmsDetail(const BmsData* data, uint32_t bmsRevision) {
+void lvglUiShowBmsDetail(const UiBmsData* data, uint32_t bmsRevision) {
   if (!ready) return;
   createBms();
   loadPage(bmsUi.screen, Page::BMS);
@@ -1943,7 +1938,7 @@ void lvglUiShowBmsDetail(const BmsData* data, uint32_t bmsRevision) {
   }
 }
 
-void lvglUiShowCells(const BmsData* data) {
+void lvglUiShowCells(const UiBmsData* data) {
   if (!ready) return;
   createCells();
   loadPage(cellsUi.screen, Page::CELLS);
@@ -2035,10 +2030,10 @@ void lvglUiShowUnavailable(const char* title, uint8_t page) {
   (void)title;
   if (page == 1) lvglUiShowBmsDetail(nullptr, 0);
   else if (page == 2) lvglUiShowCells(nullptr);
-  else lvglUiShowInstrument(nullptr, GpsState{}, 0);
+  else lvglUiShowInstrument(nullptr, UiGpsState{}, 0);
 }
 
-void lvglUiShowGps(const GpsState& gps) {
+void lvglUiShowGps(const UiGpsState& gps) {
   if (!ready) return;
   createGps();
   loadPage(gpsUi.screen, Page::GPS);
@@ -2102,15 +2097,10 @@ void lvglUiShowSettings(const SettingsMenuItem* items, uint8_t itemCount,
                     uiFontSupports(apInfo) ? apInfo : "热点已开启");
 }
 
-#undef ClockView
-#undef BmsData
-#undef GpsState
-#undef SettingsMenuItem
-
 namespace {
 
-LegacyBmsData toLegacyBms(const AppSnapshot& snapshot) {
-  LegacyBmsData result;
+UiBmsData toUiBms(const AppSnapshot& snapshot) {
+  UiBmsData result;
   const auto& source = snapshot.bms;
   result.valid = source.valid;
   result.totalVoltage = source.total_voltage;
@@ -2136,8 +2126,8 @@ LegacyBmsData toLegacyBms(const AppSnapshot& snapshot) {
   return result;
 }
 
-LegacyGpsState toLegacyGps(const AppSnapshot& snapshot) {
-  LegacyGpsState result;
+UiGpsState toUiGps(const AppSnapshot& snapshot) {
+  UiGpsState result;
   const auto& source = snapshot.gps;
   result.valid = source.valid;
   result.speedValid = source.speed_valid;
@@ -2170,8 +2160,8 @@ const char* sleepText(uint32_t seconds) {
   }
 }
 
-LegacyClockView toLegacyClock(const AppSnapshot& snapshot) {
-  LegacyClockView view;
+ClockView toUiClock(const AppSnapshot& snapshot) {
+  ClockView view;
   const time_t now = time(nullptr);
   view.valid = now >= 1704067200;
   static const char* weekdays[] = {
@@ -2899,13 +2889,13 @@ esp_err_t app_ui_init() {
 bool app_ui_render(const AppSnapshot& snapshot) {
   if (!ready || !lvgl_port_lock(100)) return false;
   runtimeWifiConnected = snapshot.wifi_connected;
-  runtimeGps = toLegacyGps(snapshot);
-  const LegacyBmsData bms = toLegacyBms(snapshot);
-  const LegacyBmsData* bmsData = bms.valid && snapshot.ble_connected ? &bms : nullptr;
+  runtimeGps = toUiGps(snapshot);
+  const UiBmsData bms = toUiBms(snapshot);
+  const UiBmsData* bmsData = bms.valid && snapshot.ble_connected ? &bms : nullptr;
 
   switch (snapshot.page) {
     case AppPage::CLOCK: {
-      const LegacyClockView clock = toLegacyClock(snapshot);
+      const ClockView clock = toUiClock(snapshot);
       lvglUiShowClock(clock);
       break;
     }
@@ -2933,7 +2923,7 @@ bool app_ui_render(const AppSnapshot& snapshot) {
                snapshot.settings.gps_update_hz);
       snprintf(slideshow, sizeof(slideshow), "%u 秒",
                snapshot.settings.slideshow_sec);
-      const LegacySettingsMenuItem items[] = {
+      const SettingsMenuItem items[] = {
           {"自动关机", sleepText(snapshot.settings.sleep_sec), false},
           {"屏幕休眠", sleepText(snapshot.settings.screen_sleep_sec), false},
           {"屏幕亮度", brightness, false},

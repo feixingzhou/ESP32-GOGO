@@ -28,3 +28,4 @@ const char* network_sta_ssid();
 uint8_t network_active_profile();
 uint8_t network_last_success_profile();
 const char* network_ap_ip();
+const char* network_ap_ssid();
