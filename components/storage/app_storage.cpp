@@ -82,6 +82,7 @@ esp_err_t app_storage_load(Settings& value) {
     uint16_t version = 0;
     nvs_get_u16(handle, "cfgVer", &version);
     if (nvs_get_u32(handle, "sleepSec", &u32) == ESP_OK) loaded.sleep_sec = u32;
+    if (nvs_get_u32(handle, "screenSleep", &u32) == ESP_OK) loaded.screen_sleep_sec = u32;
     get_string(handle, "bmsName", loaded.bms_name);
     if (loaded.bms_name[0] == '\0') std::strcpy(loaded.bms_name, "JK_BMS");
     if (nvs_get_u32(handle, "bright", &u32) == ESP_OK) loaded.brightness = std::min<uint32_t>(u32, 100);
@@ -145,6 +146,10 @@ esp_err_t app_storage_load(Settings& value) {
     nvs_get_blob(handle, "wxHourly", loaded.weather_hourly_c, &size);
     size = sizeof(loaded.weather_hourly_humidity);
     nvs_get_blob(handle, "wxHrHum", loaded.weather_hourly_humidity, &size);
+    size = sizeof(loaded.weather_hourly_precipitation_probability);
+    nvs_get_blob(handle, "wxRainP", loaded.weather_hourly_precipitation_probability, &size);
+    size = sizeof(loaded.weather_hourly_precipitation_mm);
+    nvs_get_blob(handle, "wxRainM", loaded.weather_hourly_precipitation_mm, &size);
     size = sizeof(loaded.weather_wind_speed_kmh);
     nvs_get_blob(handle, "wxWind", &loaded.weather_wind_speed_kmh, &size);
     size = sizeof(loaded.weather_wind_gust_kmh);
@@ -153,6 +158,7 @@ esp_err_t app_storage_load(Settings& value) {
     nvs_get_blob(handle, "wxPress", &loaded.weather_surface_pressure_hpa, &size);
     size = sizeof(loaded.weather_visibility_km);
     nvs_get_blob(handle, "wxVis", &loaded.weather_visibility_km, &size);
+    nvs_get_i16(handle, "wxAqi", &loaded.weather_us_aqi);
     if (nvs_get_u16(handle, "wxWindDir", &u16) == ESP_OK) loaded.weather_wind_direction_deg = u16;
     if (nvs_get_u8(handle, "wxCloud", &u8) == ESP_OK) loaded.weather_cloud_cover = u8;
     if (version >= 6) {
@@ -191,6 +197,7 @@ esp_err_t app_storage_save(const Settings& value) {
     esp_err_t result = ESP_OK;
 #define SAVE(call) do { if (result == ESP_OK) result = (call); } while (0)
     SAVE(nvs_set_u32(handle, "sleepSec", value.sleep_sec));
+    SAVE(nvs_set_u32(handle, "screenSleep", value.screen_sleep_sec));
     SAVE(set_string(handle, "bmsName", value.bms_name));
     SAVE(nvs_set_u32(handle, "bright", value.brightness));
     SAVE(nvs_set_i8(handle, "rot180", value.display_rotation_180));
@@ -245,10 +252,13 @@ esp_err_t app_storage_save(const Settings& value) {
     SAVE(nvs_set_u8(handle, "wxHrCount", value.weather_hourly_count));
     SAVE(nvs_set_blob(handle, "wxHourly", value.weather_hourly_c, sizeof(value.weather_hourly_c)));
     SAVE(nvs_set_blob(handle, "wxHrHum", value.weather_hourly_humidity, sizeof(value.weather_hourly_humidity)));
+    SAVE(nvs_set_blob(handle, "wxRainP", value.weather_hourly_precipitation_probability, sizeof(value.weather_hourly_precipitation_probability)));
+    SAVE(nvs_set_blob(handle, "wxRainM", value.weather_hourly_precipitation_mm, sizeof(value.weather_hourly_precipitation_mm)));
     SAVE(nvs_set_blob(handle, "wxWind", &value.weather_wind_speed_kmh, sizeof(value.weather_wind_speed_kmh)));
     SAVE(nvs_set_blob(handle, "wxGust", &value.weather_wind_gust_kmh, sizeof(value.weather_wind_gust_kmh)));
     SAVE(nvs_set_blob(handle, "wxPress", &value.weather_surface_pressure_hpa, sizeof(value.weather_surface_pressure_hpa)));
     SAVE(nvs_set_blob(handle, "wxVis", &value.weather_visibility_km, sizeof(value.weather_visibility_km)));
+    SAVE(nvs_set_i16(handle, "wxAqi", value.weather_us_aqi));
     SAVE(nvs_set_u16(handle, "wxWindDir", value.weather_wind_direction_deg));
     SAVE(nvs_set_u8(handle, "wxCloud", value.weather_cloud_cover));
     SAVE(set_string(handle, "nasUrl", value.nas_url));

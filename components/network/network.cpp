@@ -32,6 +32,7 @@ esp_netif_t* ap_netif;
 std::atomic_bool initialized;
 std::atomic_bool wifi_started;
 std::atomic_bool sta_connected;
+std::atomic_bool sta_connecting;
 std::atomic_bool ap_running;
 std::atomic_bool sta_enabled;
 std::atomic_bool sta_requested;
@@ -134,6 +135,24 @@ esp_err_t configure_profile(uint8_t index) {
 
 void schedule_reconnect();
 
+// Several asynchronous paths can request STA association (STA_START, the
+// reconnect timer, and a profile update). ESP-IDF logs an error when
+// esp_wifi_connect() is called again while the first attempt is still active,
+// so coalesce those requests here.
+esp_err_t connect_sta() {
+    if (!sta_enabled || sta_connected || sta_connecting.exchange(true)) {
+        return ESP_OK;
+    }
+    const esp_err_t result = esp_wifi_connect();
+    if (result == ESP_OK || result == ESP_ERR_WIFI_STATE) {
+        // ESP_ERR_WIFI_STATE means the driver was already associating; retain
+        // the guard until its connected/disconnected event arrives.
+        return ESP_OK;
+    }
+    sta_connecting = false;
+    return result;
+}
+
 void finish_failover_scan() {
     uint16_t record_count = 0;
     if (esp_wifi_scan_get_ap_num(&record_count) != ESP_OK) {
@@ -185,7 +204,7 @@ void finish_failover_scan() {
     std::free(records);
     if (selected < 0 && profile_count) selected = preferred;
     if (selected < 0 || configure_profile(static_cast<uint8_t>(selected)) != ESP_OK ||
-        esp_wifi_connect() != ESP_OK) {
+        connect_sta() != ESP_OK) {
         schedule_reconnect();
     }
 }
@@ -193,7 +212,7 @@ void finish_failover_scan() {
 void reconnect_timer_callback(void*) {
     if (!initialized || !sta_enabled) return;
     if (saved_profile_count.load() <= 1) {
-        if (esp_wifi_connect() != ESP_OK) schedule_reconnect();
+        if (connect_sta() != ESP_OK) schedule_reconnect();
         return;
     }
     wifi_scan_config_t config = {};
@@ -220,7 +239,7 @@ void schedule_reconnect() {
 void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         reconnect_delay_ms = 1000;
-        if (sta_enabled) esp_wifi_connect();
+        if (sta_enabled && connect_sta() != ESP_OK) schedule_reconnect();
     }
     else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
         if (failover_scan_pending.exchange(false) && sta_enabled) {
@@ -228,6 +247,7 @@ void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
         }
     }
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        sta_connecting = false;
         // esp_netif does not create a link-local IPv6 address automatically
         // for every STA setup.  Request one on each association so the UI
         // always has a usable fe80:: address even without router IPv6/RA.
@@ -238,12 +258,14 @@ void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
         }
     }
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        sta_connecting = false;
         clear_sta_status();
         schedule_reconnect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const auto* event = static_cast<ip_event_got_ip_t*>(data);
         esp_ip4addr_ntoa(&event->ip_info.ip, sta_ip, sizeof(sta_ip));
         sta_connected = true;
+        sta_connecting = false;
         last_success_profile = active_profile.load();
         reconnect_delay_ms = 1000;
         esp_timer_stop(reconnect_timer);
@@ -299,6 +321,7 @@ esp_err_t apply_radio_state(bool profiles_changed,
 
     if (!want_ap && !want_sta) {
         sta_enabled = false;
+        sta_connecting = false;
         failover_scan_pending = false;
         esp_timer_stop(reconnect_timer);
         clear_sta_status();
@@ -314,6 +337,7 @@ esp_err_t apply_radio_state(bool profiles_changed,
         : want_sta ? WIFI_MODE_STA : WIFI_MODE_AP;
     sta_enabled = want_sta;
     if (!want_sta) {
+        sta_connecting = false;
         failover_scan_pending = false;
         esp_timer_stop(reconnect_timer);
         clear_sta_status();
@@ -340,7 +364,14 @@ esp_err_t apply_radio_state(bool profiles_changed,
         if (want_ap && !had_ap) {
             ESP_RETURN_ON_ERROR(configure_ap(), TAG, "enable SoftAP");
         }
-        if (want_sta && (!had_sta || profiles_changed)) {
+        if (want_sta && !had_sta) {
+            // Adding STA to an already-running APSTA radio emits
+            // WIFI_EVENT_STA_START. Its handler owns the first connect; a
+            // second immediate esp_wifi_connect() races that event and makes
+            // the driver report "sta is connecting".
+            ESP_RETURN_ON_ERROR(configure_profile(last_success_profile.load()), TAG,
+                                "apply STA profile");
+        } else if (want_sta && profiles_changed) {
             // Stop any in-flight association before replacing the STA
             // credentials. esp_wifi_set_config() otherwise returns
             // ESP_ERR_WIFI_STATE while the driver is still connecting.
@@ -348,9 +379,9 @@ esp_err_t apply_radio_state(bool profiles_changed,
             esp_timer_stop(reconnect_timer);
             ESP_RETURN_ON_ERROR(configure_profile(last_success_profile.load()), TAG,
                                 "apply STA profile");
-            const esp_err_t connect_result = esp_wifi_connect();
-            if (connect_result != ESP_OK &&
-                connect_result != ESP_ERR_WIFI_CONN) return connect_result;
+            sta_connecting = false;
+            const esp_err_t connect_result = connect_sta();
+            if (connect_result != ESP_OK) return connect_result;
         }
     }
 
@@ -441,6 +472,7 @@ esp_err_t network_set_sta_active(bool active, NetworkStaPowerSave power_save) {
 void network_stop() {
     if (!initialized) return;
     sta_enabled = false;
+    sta_connecting = false;
     sta_requested = false;
     failover_scan_pending = false;
     esp_timer_stop(reconnect_timer);

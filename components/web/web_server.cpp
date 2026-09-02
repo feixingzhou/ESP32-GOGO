@@ -632,6 +632,7 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
     if (value_from_request("displayRotation180"))
         state.settings.display_rotation_180 = std::strcmp(value, "0") != 0;
     if (value_from_request("sleepSec")) state.settings.sleep_sec = std::max(0, std::atoi(value));
+    if (value_from_request("screenSleepSec")) state.settings.screen_sleep_sec = std::max(0, std::atoi(value));
     if (value_from_request("gpsHz")) {
         const int hz = std::atoi(value);
         if (hz == 1 || hz == 2 || hz == 5 || hz == 10) state.settings.gps_update_hz = hz;

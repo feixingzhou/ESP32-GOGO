@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -55,20 +56,7 @@ bool number(cJSON* object, const char* name, double& output) {
     return true;
 }
 
-bool fetch() {
-    double lat, lon;
-    char place[64];
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    lat = latitude;
-    lon = longitude;
-    strlcpy(place, district, sizeof(place));
-    xSemaphoreGive(mutex);
-    if (lat == 0 && lon == 0) return false;
-
-    char url[768];
-    std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.7f&longitude=%.7f&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=temperature_2m,relative_humidity_2m&forecast_hours=13&timezone=auto",
-        lat, lon);
+bool request(const char* url) {
     std::memset(&response_buffer, 0, sizeof(response_buffer));
     esp_http_client_config_t config = {};
     config.url = url;
@@ -82,7 +70,24 @@ bool fetch() {
     const esp_err_t result = esp_http_client_perform(client);
     const int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
-    if (result != ESP_OK || status != 200 || response_buffer.overflow) return false;
+    return result == ESP_OK && status == 200 && !response_buffer.overflow;
+}
+
+bool fetch() {
+    double lat, lon;
+    char place[64];
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    lat = latitude;
+    lon = longitude;
+    strlcpy(place, district, sizeof(place));
+    xSemaphoreGive(mutex);
+    if (lat == 0 && lon == 0) return false;
+
+    char url[768];
+    std::snprintf(url, sizeof(url),
+        "https://api.open-meteo.com/v1/forecast?latitude=%.7f&longitude=%.7f&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,cloud_cover,surface_pressure,visibility,wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,precipitation&forecast_hours=13&timezone=auto",
+        lat, lon);
+    if (!request(url)) return false;
 
     cJSON* root = cJSON_ParseWithLength(response_buffer.data, response_buffer.used);
     cJSON* current = root ? cJSON_GetObjectItemCaseSensitive(root, "current") : nullptr;
@@ -99,6 +104,8 @@ bool fetch() {
     if (number(current, "wind_direction_10m", value)) parsed.wind_direction_deg = value;
     if (number(current, "surface_pressure", value)) parsed.surface_pressure_hpa = value;
     if (number(current, "cloud_cover", value)) parsed.cloud_cover = value;
+    // Open-Meteo returns visibility in metres; the UI presents kilometres.
+    if (number(current, "visibility", value)) parsed.visibility_km = value / 1000.0;
     parsed.valid = parsed.online = parsed.fetched_online = true;
     parsed.updated_epoch = std::time(nullptr);
     strlcpy(parsed.district, place[0] ? place : "当前位置",
@@ -106,16 +113,34 @@ bool fetch() {
     cJSON* hourly = cJSON_GetObjectItemCaseSensitive(root, "hourly");
     cJSON* temperatures = hourly ? cJSON_GetObjectItemCaseSensitive(hourly, "temperature_2m") : nullptr;
     cJSON* humidities = hourly ? cJSON_GetObjectItemCaseSensitive(hourly, "relative_humidity_2m") : nullptr;
+    cJSON* precipitation_probabilities = hourly ? cJSON_GetObjectItemCaseSensitive(hourly, "precipitation_probability") : nullptr;
+    cJSON* precipitations = hourly ? cJSON_GetObjectItemCaseSensitive(hourly, "precipitation") : nullptr;
     if (cJSON_IsArray(temperatures)) {
         parsed.hourly_count = std::min<int>(cJSON_GetArraySize(temperatures), APP_WEATHER_HOURS);
         for (uint8_t index = 0; index < parsed.hourly_count; ++index) {
             cJSON* temperature = cJSON_GetArrayItem(temperatures, index);
             cJSON* humidity = cJSON_IsArray(humidities) ? cJSON_GetArrayItem(humidities, index) : nullptr;
+            cJSON* probability = cJSON_IsArray(precipitation_probabilities) ? cJSON_GetArrayItem(precipitation_probabilities, index) : nullptr;
+            cJSON* precipitation = cJSON_IsArray(precipitations) ? cJSON_GetArrayItem(precipitations, index) : nullptr;
             if (cJSON_IsNumber(temperature)) parsed.hourly_temperature_c[index] = temperature->valuedouble;
             if (cJSON_IsNumber(humidity)) parsed.hourly_humidity[index] = humidity->valueint;
+            if (cJSON_IsNumber(probability)) parsed.hourly_precipitation_probability[index] = probability->valueint;
+            if (cJSON_IsNumber(precipitation)) parsed.hourly_precipitation_mm[index] = precipitation->valuedouble;
         }
     }
     cJSON_Delete(root);
+
+    std::snprintf(url, sizeof(url),
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.7f&longitude=%.7f&current=us_aqi",
+        lat, lon);
+    if (request(url)) {
+        root = cJSON_ParseWithLength(response_buffer.data, response_buffer.used);
+        current = root ? cJSON_GetObjectItemCaseSensitive(root, "current") : nullptr;
+        if (cJSON_IsObject(current) && number(current, "us_aqi", value)) {
+            parsed.us_aqi = static_cast<int16_t>(std::lround(value));
+        }
+        cJSON_Delete(root);
+    }
     xSemaphoreTake(mutex, portMAX_DELAY);
     state = parsed;
     xSemaphoreGive(mutex);
@@ -153,10 +178,13 @@ esp_err_t weather_init(const Settings& settings) {
         state.hourly_count = settings.weather_hourly_count;
         std::copy_n(settings.weather_hourly_c, APP_WEATHER_HOURS, state.hourly_temperature_c);
         std::copy_n(settings.weather_hourly_humidity, APP_WEATHER_HOURS, state.hourly_humidity);
+        std::copy_n(settings.weather_hourly_precipitation_probability, APP_WEATHER_HOURS, state.hourly_precipitation_probability);
+        std::copy_n(settings.weather_hourly_precipitation_mm, APP_WEATHER_HOURS, state.hourly_precipitation_mm);
         state.wind_speed_kmh = settings.weather_wind_speed_kmh;
         state.wind_gust_kmh = settings.weather_wind_gust_kmh;
         state.surface_pressure_hpa = settings.weather_surface_pressure_hpa;
         state.visibility_km = settings.weather_visibility_km;
+        state.us_aqi = settings.weather_us_aqi;
         state.wind_direction_deg = settings.weather_wind_direction_deg;
         state.cloud_cover = settings.weather_cloud_cover;
         strlcpy(state.district, settings.district, sizeof(state.district));

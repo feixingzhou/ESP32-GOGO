@@ -34,6 +34,7 @@ constexpr const char* TAG = "app";
 
 enum SettingItem : uint8_t {
     SETTING_AUTO_SLEEP,
+    SETTING_SCREEN_SLEEP,
     SETTING_BRIGHTNESS,
     SETTING_DISPLAY_ROTATION,
     SETTING_GPS_RATE,
@@ -45,6 +46,7 @@ enum SettingItem : uint8_t {
 };
 
 constexpr uint32_t kAutoSleepOptions[] = {0, 60, 180, 300, 600, 1800};
+constexpr uint32_t kScreenSleepOptions[] = {0, 10, 30, 60, 120, 300, 600, 1800};
 constexpr uint8_t kBrightnessOptions[] = {25, 50, 75, 100};
 constexpr uint8_t kGpsRateOptions[] = {1, 2, 5, 10};
 constexpr uint16_t kSlideshowOptions[] = {5, 10, 20, 30, 60};
@@ -59,6 +61,7 @@ uint8_t bms_page;
 uint8_t nas_page_index;
 uint8_t setting_selected;
 bool setting_editing;
+bool weather_rain_visible;
 uint32_t last_activity_ms;
 uint32_t last_render_ms;
 uint32_t last_publish_ms;
@@ -75,6 +78,8 @@ bool bms_info_request_sent;
 bool bms_status_request_sent;
 bool wifi_was_connected;
 bool button_hold_active;
+bool screen_asleep;
+bool screen_wake_consumes_input;
 bool wifi_session_active;
 bool wifi_session_saw_connection;
 uint32_t wifi_session_started_ms;
@@ -179,6 +184,7 @@ void sync_navigation_snapshot() {
     }
     snapshot.settings_selected = setting_selected;
     snapshot.settings_editing = setting_editing;
+    snapshot.weather_rain_visible = weather_rain_visible;
     snapshot.nas_page = nas_page_index;
 
     snapshot.page = current_module().page();
@@ -334,10 +340,15 @@ void persist_runtime_state() {
                     snapshot.settings.weather_hourly_c);
         std::copy_n(snapshot.weather.hourly_humidity, APP_WEATHER_HOURS,
                     snapshot.settings.weather_hourly_humidity);
+        std::copy_n(snapshot.weather.hourly_precipitation_probability, APP_WEATHER_HOURS,
+                    snapshot.settings.weather_hourly_precipitation_probability);
+        std::copy_n(snapshot.weather.hourly_precipitation_mm, APP_WEATHER_HOURS,
+                    snapshot.settings.weather_hourly_precipitation_mm);
         snapshot.settings.weather_wind_speed_kmh = snapshot.weather.wind_speed_kmh;
         snapshot.settings.weather_wind_gust_kmh = snapshot.weather.wind_gust_kmh;
         snapshot.settings.weather_surface_pressure_hpa = snapshot.weather.surface_pressure_hpa;
         snapshot.settings.weather_visibility_km = snapshot.weather.visibility_km;
+        snapshot.settings.weather_us_aqi = snapshot.weather.us_aqi;
         snapshot.settings.weather_wind_direction_deg = snapshot.weather.wind_direction_deg;
         snapshot.settings.weather_cloud_cover = snapshot.weather.cloud_cover;
     }
@@ -497,6 +508,10 @@ void modify_selected_setting() {
             snapshot.settings.sleep_sec = next_option(snapshot.settings.sleep_sec,
                                                        kAutoSleepOptions);
             break;
+        case SETTING_SCREEN_SLEEP:
+            snapshot.settings.screen_sleep_sec = next_option(
+                snapshot.settings.screen_sleep_sec, kScreenSleepOptions);
+            break;
         case SETTING_BRIGHTNESS:
             snapshot.settings.brightness = next_option(snapshot.settings.brightness,
                                                         kBrightnessOptions);
@@ -567,8 +582,33 @@ void enter_sleep() {
     board_power_enter_deep_sleep();
 }
 
+void wake_screen(uint32_t current_ms) {
+    if (!screen_asleep) return;
+    const esp_err_t result = display_wake();
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "wake screen: %s", esp_err_to_name(result));
+        return;
+    }
+    screen_asleep = false;
+    last_activity_ms = current_ms;
+    ++ui_status_revision;
+}
+
+void sleep_screen() {
+    const esp_err_t result = display_sleep();
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "sleep screen: %s", esp_err_to_name(result));
+        return;
+    }
+    screen_asleep = true;
+}
+
 void handle_button(button_event_t event) {
     last_activity_ms = now_ms();
+    if (screen_wake_consumes_input) {
+        screen_wake_consumes_input = false;
+        return;
+    }
     if (event == BUTTON_EVENT_VERY_LONG) {
         enter_sleep();
         return;
@@ -588,6 +628,7 @@ void button_clock_module(button_event_t event) {
         enter_selected_app();
     } else if (event == BUTTON_EVENT_DOUBLE) {
         app_shell.hide_launcher();
+        weather_rain_visible = !weather_rain_visible;
         render_current();
     }
 }
@@ -760,6 +801,10 @@ extern "C" void app_main() {
 
     for (;;) {
         const bool button_pressed = button_is_pressed();
+        if (screen_asleep && button_pressed) {
+            wake_screen(now_ms());
+            screen_wake_consumes_input = true;
+        }
         if (button_pressed != button_hold_active &&
             app_ui_set_button_hold(button_pressed, button_pressed_ms(),
                                    BOARD_BUTTON_LONG_MS, BOARD_BUTTON_VERY_LONG_MS)) {
@@ -775,7 +820,7 @@ extern "C" void app_main() {
             snapshot.settings = pending;
             nas_monitor_set_settings(snapshot.settings);
             camera_app_set_settings(snapshot.settings);
-            display_set_brightness(snapshot.settings.brightness);
+            if (!screen_asleep) display_set_brightness(snapshot.settings.brightness);
             display_set_rotation_180(snapshot.settings.display_rotation_180);
             gps_set_update_rate(snapshot.settings.gps_update_hz);
             weather_set_location(snapshot.settings.latitude, snapshot.settings.longitude,
@@ -841,6 +886,12 @@ extern "C" void app_main() {
 
         update_wireless_lifecycle(current_ms);
         current_module().update(current_ms);
+
+        if (!screen_asleep && snapshot.settings.screen_sleep_sec &&
+            current_ms - last_activity_ms >=
+                snapshot.settings.screen_sleep_sec * 1000ULL) {
+            sleep_screen();
+        }
 
         if (snapshot.settings.sleep_sec &&
             current_ms - last_activity_ms >= snapshot.settings.sleep_sec * 1000ULL) {

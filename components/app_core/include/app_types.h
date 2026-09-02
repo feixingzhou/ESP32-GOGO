@@ -16,6 +16,7 @@ struct WifiProfile {
 
 struct Settings {
     uint32_t sleep_sec = 300;
+    uint32_t screen_sleep_sec = 60;
     char bms_name[32] = "JK_BMS";
     uint8_t brightness = 100;
     bool display_rotation_180 = false;
@@ -42,10 +43,13 @@ struct Settings {
     uint8_t weather_hourly_count = 0;
     float weather_hourly_c[APP_WEATHER_HOURS] = {};
     uint8_t weather_hourly_humidity[APP_WEATHER_HOURS] = {};
+    uint8_t weather_hourly_precipitation_probability[APP_WEATHER_HOURS] = {};
+    float weather_hourly_precipitation_mm[APP_WEATHER_HOURS] = {};
     float weather_wind_speed_kmh = 0.0f;
     float weather_wind_gust_kmh = 0.0f;
     float weather_surface_pressure_hpa = 0.0f;
     float weather_visibility_km = 0.0f;
+    int16_t weather_us_aqi = -1;
     uint16_t weather_wind_direction_deg = 0;
     uint8_t weather_cloud_cover = 0;
     char nas_url[160] = {};
@@ -113,12 +117,15 @@ struct WeatherState {
     float wind_gust_kmh = 0.0f;
     float surface_pressure_hpa = 0.0f;
     float visibility_km = 0.0f;
+    int16_t us_aqi = -1;
     uint16_t wind_direction_deg = 0;
     uint8_t cloud_cover = 0;
     uint32_t updated_epoch = 0;
     uint8_t hourly_count = 0;
     float hourly_temperature_c[APP_WEATHER_HOURS] = {};
     uint8_t hourly_humidity[APP_WEATHER_HOURS] = {};
+    uint8_t hourly_precipitation_probability[APP_WEATHER_HOURS] = {};
+    float hourly_precipitation_mm[APP_WEATHER_HOURS] = {};
     char district[64] = {};
 };
 
@@ -172,6 +179,7 @@ struct AppSnapshot {
     uint32_t nas_revision = 0;
     uint8_t nas_page = 0;
     bool launcher_visible = false;
+    bool weather_rain_visible = false;
     const char* launcher_app_name = "";
     uint8_t launcher_selected = 0;
     uint8_t launcher_count = 0;

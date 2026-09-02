@@ -240,6 +240,14 @@ esp_err_t display_draw_rgb565(int x, int y, int width, int height,
     return result;
 }
 
+esp_err_t display_sleep(void) {
+    return apply_backlight(0);
+}
+
+esp_err_t display_wake(void) {
+    return apply_backlight(brightness);
+}
+
 esp_err_t display_clear(void) {
     if (!ready) return ESP_ERR_INVALID_STATE;
     uint16_t* row = heap_caps_calloc(BOARD_LCD_WIDTH, sizeof(uint16_t),

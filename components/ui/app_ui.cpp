@@ -55,17 +55,16 @@ struct LegacyClockView {
   uint8_t weatherHumidity = 0;
   uint8_t weatherCode = 0;
   float weatherApparentC = 0.0f;
-  float weatherWindSpeedKmh = 0.0f;
   float weatherWindGustKmh = 0.0f;
   float weatherPressureHpa = 0.0f;
   float weatherVisibilityKm = 0.0f;
-  uint16_t weatherWindDirectionDeg = 0;
+  int16_t weatherUsAqi = -1;
   uint8_t weatherCloudCover = 0;
   uint8_t weatherHourlyCount = 0;
-  float weatherHourlyC[APP_WEATHER_HOURS]{};
-  uint8_t weatherHourlyHumidity[APP_WEATHER_HOURS]{};
+  uint8_t weatherRainProbability[APP_WEATHER_HOURS]{};
+  float weatherRainMm[APP_WEATHER_HOURS]{};
+  bool weatherRainVisible = false;
   const char* weatherDistrict = "";
-  const char* weatherText = "";
   bool wifiConnected = false;
   bool gpsActive = false;
 };
@@ -143,8 +142,6 @@ constexpr int16_t SCREEN_W = 240;
 constexpr int16_t SCREEN_H = 320;
 constexpr int16_t MEDIA_W = 230;
 constexpr int16_t MEDIA_H = 164;
-constexpr int16_t TEMP_CHART_W = 228;
-constexpr int16_t TEMP_CHART_H = 114;
 // Leave a 2px margin on the right of Canvas charts.  A full-width opaque
 // canvas otherwise paints over the rounded panel's right-hand border.
 constexpr int16_t POWER_CHART_W = 220;
@@ -218,26 +215,27 @@ struct HomeUi {
   lv_obj_t* humidity = nullptr;
   lv_obj_t* humidityUnit = nullptr;
   lv_obj_t* chartPanel = nullptr;
-  lv_obj_t* chart = nullptr;
   lv_obj_t* weatherMetricValue[6]{};
   lv_obj_t* weatherMetricTitle[6]{};
-  // Retained for the dormant legacy chart renderer; the home page now uses
-  // the six weather metrics below instead.
-  lv_obj_t* chartValue[5]{};
-  lv_obj_t* chartTime[5]{};
   lv_obj_t* launcher = nullptr;
   lv_obj_t* launcherRow[3]{};
   lv_obj_t* launcherIcon[3]{};
   lv_obj_t* launcherName[3]{};
   lv_obj_t* launcherHint[3]{};
   uint16_t* mediaPixels = nullptr;
-  uint16_t* chartPixels = nullptr;
   uint8_t mediaCode = 0xFF;
   uint8_t iconCode = 0xFF;
   bool launcherVisible = false;
   uint8_t launcherSelected = 0xFF;
   bool weatherVisible = false;
 } home;
+
+struct RainUi {
+  lv_obj_t* screen = nullptr;
+  lv_obj_t* time[12]{};
+  lv_obj_t* probability[12]{};
+  lv_obj_t* amount[12]{};
+} rainUi;
 
 struct InstrumentUi {
   lv_obj_t* screen = nullptr;
@@ -376,60 +374,6 @@ void drawCurveShadow(uint16_t* pixels, int width, int height, const int* xs,
                      const int* ys, uint8_t count, int baseline,
                      uint16_t color, uint8_t peakAlpha = 62);
 
-uint16_t hsv565(float hue, float saturation = 1.0f, float value = 1.0f) {
-  hue = fmodf(hue, 360.0f);
-  if (hue < 0.0f) hue += 360.0f;
-  saturation = constrain(saturation, 0.0f, 1.0f);
-  value = constrain(value, 0.0f, 1.0f);
-  const float chroma = value * saturation;
-  const float section = hue / 60.0f;
-  const float x = chroma * (1.0f - fabsf(fmodf(section, 2.0f) - 1.0f));
-  float red = 0.0f, green = 0.0f, blue = 0.0f;
-  if (section < 1.0f) { red = chroma; green = x; }
-  else if (section < 2.0f) { red = x; green = chroma; }
-  else if (section < 3.0f) { green = chroma; blue = x; }
-  else if (section < 4.0f) { green = x; blue = chroma; }
-  else if (section < 5.0f) { red = x; blue = chroma; }
-  else { red = chroma; blue = x; }
-  const float match = value - chroma;
-  return rgb565(lroundf((red + match) * 255.0f),
-                lroundf((green + match) * 255.0f),
-                lroundf((blue + match) * 255.0f));
-}
-
-uint16_t temperatureColor(float celsius) {
-  // Hue interpolation, rather than RGB interpolation, is important here:
-  // direct green->red RGB blending crosses muddy olive and is exactly why the
-  // first hardware build looked desaturated next to the gallery mock-up.
-  if (celsius <= -10.0f) return hsv565(226.0f, 1.0f, 0.34f);
-  if (celsius < 6.0f) {
-    const float t = (celsius + 10.0f) / 16.0f;
-    return hsv565(226.0f - 6.0f * t, 1.0f, 0.34f + 0.66f * t);
-  }
-  if (celsius < 20.0f) {
-    const float t = (celsius - 6.0f) / 14.0f;
-    return hsv565(220.0f - 98.0f * t);
-  }
-  if (celsius < 34.0f) {
-    const float t = (celsius - 20.0f) / 14.0f;
-    return hsv565(122.0f * (1.0f - t));
-  }
-  if (celsius < 40.0f) {
-    return hsv565(0.0f, 1.0f, 1.0f - 0.72f * ((celsius - 34.0f) / 6.0f));
-  }
-  return hsv565(0.0f, 1.0f, 0.28f);
-}
-
-uint16_t powerColor(float watts) {
-  const float magnitude = fabsf(watts);
-  if (magnitude <= 1500.0f) {
-    return hsv565(122.0f * (1.0f - magnitude / 1500.0f));
-  }
-  return hsv565(0.0f, 1.0f,
-                1.0f - 0.72f * constrain((magnitude - 1500.0f) / 700.0f,
-                                          0.0f, 1.0f));
-}
-
 uint16_t socGradient565(float level) {
   level = constrain(level, 0.0f, 1.0f);
   const uint8_t red = level <= 0.5f
@@ -446,43 +390,6 @@ lv_color_t socGradientLv(float level) {
   const uint8_t green = level <= 0.5f
       ? static_cast<uint8_t>(level * 510.0f) : 255;
   return lv_color_make(red, green, 0);
-}
-
-void bmsGradientRgb(float level, uint8_t& red, uint8_t& green, uint8_t& blue) {
-  level = constrain(level, 0.0f, 1.0f);
-  static constexpr float stops[4] = {0.0f, 0.40f, 0.625f, 1.0f};
-  static constexpr uint8_t reds[4] = {255, 255, 0, 0};
-  static constexpr uint8_t greens[4] = {59, 235, 230, 230};
-  static constexpr uint8_t blues[4] = {48, 59, 0, 0};
-  for (uint8_t i = 0; i < 3; ++i) {
-    if (level <= stops[i + 1]) {
-      const float amount = (level - stops[i]) / (stops[i + 1] - stops[i]);
-      red = reds[i] + (reds[i + 1] - reds[i]) * amount;
-      green = greens[i] + (greens[i + 1] - greens[i]) * amount;
-      blue = blues[i] + (blues[i + 1] - blues[i]) * amount;
-      return;
-    }
-  }
-  red = reds[3];
-  green = greens[3];
-  blue = blues[3];
-}
-
-uint16_t bmsGradientColor(float level, bool dimmed = false) {
-  uint8_t red = 0, green = 0, blue = 0;
-  bmsGradientRgb(level, red, green, blue);
-  if (!dimmed) return rgb565(red, green, blue);
-  static constexpr float stops[4] = {0.0f, 0.40f, 0.625f, 1.0f};
-  static constexpr float alpha[4] = {0.36f, 0.25f, 0.21f, 0.15f};
-  float opacity = alpha[3];
-  for (uint8_t i = 0; i < 3; ++i) {
-    if (level <= stops[i + 1]) {
-      const float amount = (level - stops[i]) / (stops[i + 1] - stops[i]);
-      opacity = alpha[i] + (alpha[i + 1] - alpha[i]) * amount;
-      break;
-    }
-  }
-  return rgb565(red * opacity, green * opacity, blue * opacity);
 }
 
 uint16_t powerChartColor(float power, bool dimmed = false) {
@@ -912,113 +819,17 @@ void loadWeatherMedia(uint8_t code) {
   lv_obj_invalidate(home.media);
 }
 
-void drawTemperatureChart(const ClockView& view) {
-  if (!home.chartPixels) return;
-  fillCanvas(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H, rgb565(11, 11, 12));
-  constexpr int plotLeft = 12;
-  constexpr int plotRight = 204;
-  constexpr int plotTop = 18;
-  constexpr int plotBottom = 72;
-  constexpr int baseline = 72;
-  drawLine(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H,
-           plotLeft, baseline, 216, baseline, rgb565(46, 46, 50));
-  for (uint8_t i = 0; i < 5; ++i) {
-    const int x = plotLeft + i * 48;
-    drawLine(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H,
-             x, plotTop, x, baseline, rgb565(46, 46, 50));
-  }
-  const uint8_t count = std::min<uint8_t>(view.weatherHourlyCount, 13);
-  if (count < 2) {
-    for (uint8_t i = 0; i < 5; ++i) {
-      lv_label_set_text(home.chartValue[i], "-");
-      lv_label_set_text(home.chartTime[i], "--:--");
-    }
-    lv_obj_invalidate(home.chart);
-    return;
-  }
-  float minimum = view.weatherHourlyHumidity[0];
-  float maximum = view.weatherHourlyHumidity[0];
-  for (uint8_t i = 1; i < count; ++i) {
-    minimum = std::min(minimum, static_cast<float>(view.weatherHourlyHumidity[i]));
-    maximum = std::max(maximum, static_cast<float>(view.weatherHourlyHumidity[i]));
-  }
-  if (maximum - minimum < 4.0f) {
-    maximum += 2.0f;
-    minimum -= 2.0f;
-  } else {
-    maximum += 1.0f;
-    minimum -= 1.0f;
-  }
-  auto mapY = [&](float value) {
-    return plotTop + int((maximum - value) / (maximum - minimum) *
-                         (plotBottom - plotTop));
-  };
-  uint8_t sampleIndex[5]{};
-  int sampleX[5]{};
-  int sampleY[5]{};
-  for (uint8_t i = 0; i < 5; ++i) {
-    sampleIndex[i] = static_cast<uint8_t>(lroundf(i * (count - 1.0f) / 4.0f));
-    sampleX[i] = plotLeft + i * 48;
-    sampleY[i] = mapY(view.weatherHourlyHumidity[sampleIndex[i]]);
-  }
-  for (uint8_t segment = 0; segment < 4; ++segment) {
-    const int x0 = sampleX[segment];
-    const int x1 = sampleX[segment + 1];
-    const float v0 = view.weatherHourlyHumidity[sampleIndex[segment]];
-    const float v1 = view.weatherHourlyHumidity[sampleIndex[segment + 1]];
-    const int y0 = mapY(v0);
-    const int y1 = mapY(v1);
-    for (int x = x0; x <= x1; ++x) {
-      const float t = x1 == x0 ? 0.0f : (x - x0) / float(x1 - x0);
-      const int y = lroundf(y0 + (y1 - y0) * t);
-      // Keep the colour constant across time.  Only opacity changes between
-      // the curve and baseline, producing a true top-to-bottom projection.
-      const uint16_t color = rgb565(0, 232, 74);
-      for (int fillY = y + 2; fillY <= baseline; ++fillY) {
-        const float strength = (baseline - fillY + 1) /
-                               float(std::max(1, baseline - y + 1));
-        const uint8_t alpha = 36 + static_cast<uint8_t>(184 * strength);
-        uint16_t& pixel = home.chartPixels[fillY * TEMP_CHART_W + x];
-        pixel = blend565(pixel, color, alpha);
-      }
-      setPixel(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H, x, y - 1, color);
-      setPixel(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H, x, y, color);
-      setPixel(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H, x, y + 1, color);
-    }
-  }
-  // The filled projection above keeps the dashboard's glow; this soft spline
-  // gives its edge a continuous, less mechanical motion between hourly points.
-  drawSmoothCurve(home.chartPixels, TEMP_CHART_W, TEMP_CHART_H, sampleX, sampleY,
-                  5, rgb565(0, 232, 74));
-  int currentHour = -1;
-  if (view.timeText[0] >= '0' && view.timeText[0] <= '9' &&
-      view.timeText[1] >= '0' && view.timeText[1] <= '9') {
-    currentHour = (view.timeText[0] - '0') * 10 + (view.timeText[1] - '0');
-  }
-  for (uint8_t i = 0; i < 5; ++i) {
-    const float value = view.weatherHourlyHumidity[sampleIndex[i]];
-    lv_label_set_text_fmt(home.chartValue[i], "%d%%",
-                          static_cast<int>(lroundf(value)));
-    lv_obj_set_pos(home.chartValue[i],
-                    std::max(6, std::min(TEMP_CHART_W - 30, sampleX[i] - 7)),
-                    std::max(7, sampleY[i] - 12));
-    if (currentHour >= 0) {
-      lv_label_set_text_fmt(home.chartTime[i], "%02d:00",
-                            (currentHour + sampleIndex[i]) % 24);
-    } else {
-      lv_label_set_text_fmt(home.chartTime[i], "+%uH", sampleIndex[i]);
-    }
-  }
-  lv_obj_invalidate(home.chart);
-}
-
 void updateHomeWeatherMetrics(const ClockView& view) {
   static const char* titles[6] = {
-      "体感温度", "风速 / 风向", "阵风", "气压", "云量", "能见度"};
+      "体感温度", "空气质量", "阵风", "气压", "云量", "能见度"};
   char values[6][18];
   if (view.weatherOnline) {
     snprintf(values[0], sizeof(values[0]), "%.0f°", view.weatherApparentC);
-    snprintf(values[1], sizeof(values[1]), "%.0f", view.weatherWindSpeedKmh);
+    if (view.weatherUsAqi >= 0) {
+      snprintf(values[1], sizeof(values[1]), "%d", view.weatherUsAqi);
+    } else {
+      snprintf(values[1], sizeof(values[1]), "-");
+    }
     snprintf(values[2], sizeof(values[2]), "%.0f", view.weatherWindGustKmh);
     snprintf(values[3], sizeof(values[3]), "%.0f", view.weatherPressureHpa);
     snprintf(values[4], sizeof(values[4]), "%u%%", view.weatherCloudCover);
@@ -1026,7 +837,7 @@ void updateHomeWeatherMetrics(const ClockView& view) {
   } else {
     for (char (&value)[18] : values) snprintf(value, sizeof(value), "-");
   }
-  static const lv_color_t colors[6] = {C_ORANGE, C_BLUE, C_YELLOW,
+  static const lv_color_t colors[6] = {C_ORANGE, C_GREEN, C_YELLOW,
                                        C_WHITE, C_DIM, C_GREEN};
   for (uint8_t i = 0; i < 6; ++i) {
     lv_label_set_text(home.weatherMetricValue[i], values[i]);
@@ -1034,9 +845,10 @@ void updateHomeWeatherMetrics(const ClockView& view) {
     lv_obj_set_style_text_color(home.weatherMetricValue[i],
                                 view.weatherOnline ? colors[i] : C_DIM, 0);
   }
-  // Wind direction is a useful qualifier without taking another grid cell.
-  if (view.weatherOnline) {
-    lv_label_set_text_fmt(home.weatherMetricTitle[1], "风速 %u°", view.weatherWindDirectionDeg);
+  if (view.weatherOnline && view.weatherUsAqi >= 0) {
+    const lv_color_t aqiColor = view.weatherUsAqi <= 50 ? C_GREEN
+                              : view.weatherUsAqi <= 100 ? C_YELLOW : C_RED;
+    lv_obj_set_style_text_color(home.weatherMetricValue[1], aqiColor, 0);
   }
 }
 
@@ -1125,23 +937,23 @@ void createHome() {
   home.time = createLabel(home.screen, &lv_font_dashboard_time_48, C_WHITE,
                           12, 118, 218, LV_TEXT_ALIGN_LEFT);
 
-  // Weather summary row at y=172.  Values and both icons remain dynamic while
-  // their boxes stay fixed, so longer districts cannot move the right group.
-  home.location = createLabel(home.screen, &lv_font_jkbms_16, C_WHITE, 5, 172, 94);
+  // Weather summary row. Values, district and weather icon sit 2px lower than
+  // the humidity icon, whose source asset is deliberately left unchanged.
+  home.location = createLabel(home.screen, &lv_font_jkbms_16, C_WHITE, 5, 176, 94);
   lv_obj_set_style_text_letter_space(home.location, -1, 0);
   lv_label_set_long_mode(home.location, LV_LABEL_LONG_DOT);
   home.weatherIcon = lv_obj_create(home.screen);
   lv_obj_remove_style_all(home.weatherIcon);
-  lv_obj_set_pos(home.weatherIcon, 104, 171);
+  lv_obj_set_pos(home.weatherIcon, 104, 173);
   lv_obj_set_size(home.weatherIcon, 24, 24);
   home.temperature = createLabel(home.screen, &lv_font_dashboard_metric_20,
-                                 C_WHITE, 129, 172, 34, LV_TEXT_ALIGN_LEFT);
+                                 C_WHITE, 129, 174, 34, LV_TEXT_ALIGN_LEFT);
   home.humidityIcon = lv_image_create(home.screen);
   lv_image_set_src(home.humidityIcon, &lv_image_dashboard_humidity);
   lv_obj_set_pos(home.humidityIcon, 166, 171);
   lv_obj_set_size(home.humidityIcon, 24, 24);
   home.humidity = createLabel(home.screen, &lv_font_dashboard_metric_20,
-                              C_WHITE, 189, 172, 46, LV_TEXT_ALIGN_RIGHT);
+                              C_WHITE, 189, 174, 46, LV_TEXT_ALIGN_RIGHT);
 
   home.chartPanel = createPanel(home.screen, 5, 198, 230, 116, 12);
   static constexpr int x[3] = {8, 84, 160};
@@ -1149,16 +961,16 @@ void createHome() {
     const int row = i / 3;
     const int col = i % 3;
     home.weatherMetricValue[i] = createLabel(home.chartPanel,
-        &lv_font_dashboard_metric_20, C_WHITE, x[col], 10 + row * 52, 66,
+        &lv_font_dashboard_metric_20, C_WHITE, x[col], 10 + row * 52 + (row ? 4 : 0), 66,
         LV_TEXT_ALIGN_CENTER);
     home.weatherMetricTitle[i] = createLabel(home.chartPanel,
-        &lv_font_jkbms_12, C_DIM, x[col], 33 + row * 52, 66,
+        &lv_font_jkbms_12, C_DIM, x[col], 33 + row * 52 + (row ? 4 : 0), 66,
         LV_TEXT_ALIGN_CENTER);
   }
   for (int dividerX : {77, 153}) {
     iconPart(home.chartPanel, dividerX, 10, 1, 92, C_FAINT, 0);
   }
-  iconPart(home.chartPanel, 8, 58, 214, 1, C_FAINT, 0);
+  iconPart(home.chartPanel, 8, 56, 214, 1, C_FAINT, 0);
 
   // A compact vertical carousel: the selected app has the visual focus while
   // the adjacent entries remain visible enough to make the next key press
@@ -1182,6 +994,52 @@ void createHome() {
     home.launcherHint[index] = createLabel(home.launcherRow[index],
                                            &lv_font_dashboard_micro_7, C_DIM,
                                            55, 24, 132, LV_TEXT_ALIGN_LEFT);
+  }
+}
+
+void createHeader(lv_obj_t* screen, const char* title, uint8_t selected);
+
+void createRainPage() {
+  if (rainUi.screen) return;
+  rainUi.screen = createScreen();
+  createHeader(rainUi.screen, "降雨预报", 0);
+  lv_obj_t* hint = createLabel(rainUi.screen, &lv_font_jkbms_12, C_DIM,
+                               8, 28, 224, LV_TEXT_ALIGN_CENTER);
+  lv_label_set_text(hint, "未来 12 小时 · 概率 / 雨量");
+  for (uint8_t index = 0; index < 12; ++index) {
+    const int column = index % 3;
+    const int row = index / 3;
+    lv_obj_t* card = createPanel(rainUi.screen, 8 + column * 76,
+                                 47 + row * 65, 72, 59, 8);
+    rainUi.time[index] = createLabel(card, &lv_font_jkbms_12, C_DIM,
+                                     4, 3, 64, LV_TEXT_ALIGN_CENTER);
+    rainUi.probability[index] = createLabel(card, &lv_font_dashboard_metric_20,
+                                            C_BLUE, 4, 16, 64, LV_TEXT_ALIGN_CENTER);
+    rainUi.amount[index] = createLabel(card, &lv_font_jkbms_12, C_DIM,
+                                       4, 40, 64, LV_TEXT_ALIGN_CENTER);
+  }
+}
+
+void showRainPage(const ClockView& view) {
+  createRainPage();
+  loadPage(rainUi.screen, Page::HOME);
+  int currentHour = -1;
+  if (view.timeText[0] >= '0' && view.timeText[0] <= '9') {
+    currentHour = (view.timeText[0] - '0') * 10 + (view.timeText[1] - '0');
+  }
+  for (uint8_t index = 0; index < 12; ++index) {
+    if (!view.weatherOnline || index >= view.weatherHourlyCount) {
+      lv_label_set_text(rainUi.time[index], "--:--");
+      lv_label_set_text(rainUi.probability[index], "-");
+      lv_label_set_text(rainUi.amount[index], "- mm");
+      continue;
+    }
+    lv_label_set_text_fmt(rainUi.time[index], "%02d:00",
+                          currentHour < 0 ? index : (currentHour + index) % 24);
+    lv_label_set_text_fmt(rainUi.probability[index], "%u%%",
+                          view.weatherRainProbability[index]);
+    lv_label_set_text_fmt(rainUi.amount[index], "%.1f mm",
+                          view.weatherRainMm[index]);
   }
 }
 
@@ -1870,6 +1728,10 @@ void lvglUiInit() {
 
 void lvglUiShowClock(const ClockView& view) {
   if (!ready) return;
+  if (view.weatherRainVisible) {
+    showRainPage(view);
+    return;
+  }
   createHome();
   loadPage(home.screen, Page::HOME);
   lv_obj_set_style_text_color(home.statusWifi,
@@ -2268,20 +2130,13 @@ LegacyGpsState toLegacyGps(const AppSnapshot& snapshot) {
   return result;
 }
 
-const char* weatherText(uint8_t code) {
-  if (code <= 1) return "晴朗";
-  if (code <= 3) return "多云";
-  if (code <= 48) return "雾";
-  if (code <= 67) return "降雨";
-  if (code <= 77) return "降雪";
-  if (code <= 82) return "阵雨";
-  return "雷暴";
-}
-
 const char* sleepText(uint32_t seconds) {
   switch (seconds) {
     case 0: return "关闭";
+    case 10: return "10 秒";
+    case 30: return "30 秒";
     case 60: return "1 分钟";
+    case 120: return "2 分钟";
     case 180: return "3 分钟";
     case 300: return "5 分钟";
     case 600: return "10 分钟";
@@ -2319,20 +2174,19 @@ LegacyClockView toLegacyClock(const AppSnapshot& snapshot) {
   view.weatherHumidity = weather.humidity;
   view.weatherCode = weather.weather_code;
   view.weatherApparentC = weather.apparent_temperature_c;
-  view.weatherWindSpeedKmh = weather.wind_speed_kmh;
   view.weatherWindGustKmh = weather.wind_gust_kmh;
   view.weatherPressureHpa = weather.surface_pressure_hpa;
   view.weatherVisibilityKm = weather.visibility_km;
-  view.weatherWindDirectionDeg = weather.wind_direction_deg;
+  view.weatherUsAqi = weather.us_aqi;
   view.weatherCloudCover = weather.cloud_cover;
   view.weatherHourlyCount = std::min<uint8_t>(weather.hourly_count,
                                                APP_WEATHER_HOURS);
   for (uint8_t index = 0; index < view.weatherHourlyCount; ++index) {
-    view.weatherHourlyC[index] = weather.hourly_temperature_c[index];
-    view.weatherHourlyHumidity[index] = weather.hourly_humidity[index];
+    view.weatherRainProbability[index] = weather.hourly_precipitation_probability[index];
+    view.weatherRainMm[index] = weather.hourly_precipitation_mm[index];
   }
   view.weatherDistrict = weather.district;
-  view.weatherText = weatherText(weather.weather_code);
+  view.weatherRainVisible = snapshot.weather_rain_visible;
   view.wifiConnected = snapshot.wifi_connected;
   view.gpsActive = snapshot.gps.valid;
   view.launcherVisible = snapshot.launcher_visible;
@@ -2484,13 +2338,13 @@ void createNasScreen() {
   // little more headroom under the network-rate row.
   lv_obj_t* disks = createPanel(nasUi.screen, 8, 233, 224, 71, 10);
   lv_obj_t* disksTitle = createLabel(disks, &lv_font_jkbms_12,
-                                     C_DIM, 10, 2, 100);
+                                     C_DIM, 10, 5, 100);
   lv_label_set_text(disksTitle, "VOLUMES");
   for (uint8_t index = 0; index < APP_NAS_DISK_COUNT; ++index) {
     const int column = index % 3;
     const int row = index / 3;
     const int x = 10 + column * 70;
-    const int y = 16 + row * 21;
+    const int y = 19 + row * 21;
     nasUi.diskLabel[index] = createLabel(disks, &lv_font_jkbms_12,
                                          C_DIM, x, y, 59);
     nasUi.diskBar[index] = lv_bar_create(disks);
@@ -3055,7 +2909,8 @@ bool app_ui_render(const AppSnapshot& snapshot) {
       snprintf(slideshow, sizeof(slideshow), "%u 秒",
                snapshot.settings.slideshow_sec);
       const LegacySettingsMenuItem items[] = {
-          {"自动休眠", sleepText(snapshot.settings.sleep_sec), false},
+          {"自动关机", sleepText(snapshot.settings.sleep_sec), false},
+          {"屏幕休眠", sleepText(snapshot.settings.screen_sleep_sec), false},
           {"屏幕亮度", brightness, false},
           {"显示方向", rotation, false},
           {"GPS 更新率", gpsRate, false},
