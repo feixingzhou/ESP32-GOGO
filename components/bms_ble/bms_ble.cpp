@@ -45,6 +45,7 @@ std::atomic_bool connected;
 std::atomic_bool enabled;
 std::atomic_bool device_info_received;
 std::atomic_uint32_t data_revision;
+std::atomic_uint64_t peer_address;
 SemaphoreHandle_t data_mutex;
 QueueHandle_t notification_queue;
 TaskHandle_t parser_task_handle;
@@ -228,6 +229,31 @@ void queue_parser_reset() {
     xQueueSend(notification_queue, &reset, 0);
 }
 
+uint64_t pack_address(const uint8_t address[6]) {
+    uint64_t packed = 0;
+    for (uint8_t index = 0; index < 6; ++index)
+        packed |= static_cast<uint64_t>(address[index]) << (index * 8);
+    return packed;
+}
+
+void cache_peer_address(uint16_t handle) {
+    ble_gap_conn_desc description = {};
+    if (ble_gap_conn_find(handle, &description) != 0) {
+        peer_address = 0;
+        return;
+    }
+    // Prefer the identity address after privacy resolution, but retain the OTA
+    // address for common JK BMS devices that use a static Bluetooth address.
+    const ble_addr_t* address = &description.peer_id_addr;
+    bool empty = true;
+    for (uint8_t byte : address->val) empty = empty && byte == 0;
+    if (empty) address = &description.peer_ota_addr;
+    peer_address.store(pack_address(address->val), std::memory_order_release);
+    ESP_LOGI(TAG, "connected BMS address=%02x:%02x:%02x:%02x:%02x:%02x",
+             address->val[5], address->val[4], address->val[3],
+             address->val[2], address->val[1], address->val[0]);
+}
+
 int gap_event(ble_gap_event* event, void*) {
     switch (event->type) {
         case BLE_GAP_EVENT_DISC: {
@@ -248,6 +274,7 @@ int gap_event(ble_gap_event* event, void*) {
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status) { start_scan(); return 0; }
             connection_handle = event->connect.conn_handle;
+            cache_peer_address(connection_handle);
             device_info_received = false;
             service_start = service_end = 0;
             write_handle = notify_handle = cccd_handle = kInvalidHandle;
@@ -259,6 +286,7 @@ int gap_event(ble_gap_event* event, void*) {
             connected = false;
             device_info_received = false;
             connection_handle = BLE_HS_CONN_HANDLE_NONE;
+            peer_address = 0;
             queue_parser_reset();
             start_scan();
             return 0;
@@ -345,6 +373,15 @@ void bms_ble_stop() {
 bool bms_ble_connected() { return connected; }
 
 bool bms_ble_has_device_info() { return device_info_received; }
+
+bool bms_ble_peer_address_copy(uint8_t output[6]) {
+    if (!output) return false;
+    const uint64_t packed = peer_address.load(std::memory_order_acquire);
+    if (!packed) return false;
+    for (uint8_t index = 0; index < 6; ++index)
+        output[index] = static_cast<uint8_t>(packed >> (index * 8));
+    return true;
+}
 
 bool bms_ble_data_copy(BmsData& output) {
     if (!data_mutex) return false;

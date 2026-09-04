@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_partition.h"
+#include "bms_ble.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -39,6 +40,12 @@ constexpr uint32_t kUploadPersistEveryBatches = 8;
 // HTTPS certificate verification and the HTTP client execute on this worker's
 // call stack.  Keep headroom beyond the recorder's normal flash-only workload.
 constexpr uint32_t kHistoryTaskStackBytes = 12 * 1024;
+// HistoryRecord stays byte-for-byte compatible with existing flash logs. Its
+// old fixed flags value (1) is now a compact BMS identity slot; slot 1 remains
+// the legacy GOGO identity so records written by older firmware still upload.
+constexpr uint8_t kLegacyDeviceSlot = 1;
+constexpr uint8_t kFirstBmsDeviceSlot = 2;
+constexpr size_t kBmsIdentityCount = 32;
 
 #pragma pack(push, 1)
 struct SectorHeader {
@@ -79,6 +86,18 @@ SemaphoreHandle_t settings_lock;
 Settings upload_settings;
 char device_id[24] = "gogo_unknown";
 
+struct BmsIdentity {
+    uint8_t slot;
+    uint8_t address[6];
+};
+
+struct BmsIdentityRegistry {
+    uint8_t count;
+    BmsIdentity identities[kBmsIdentityCount];
+};
+
+BmsIdentityRegistry bms_identities = {};
+
 std::atomic_uint32_t next_sequence;
 std::atomic_uint32_t oldest_sequence;
 std::atomic_uint32_t upload_cursor;
@@ -104,6 +123,85 @@ uint16_t crc16(const void* bytes, size_t length) {
     return crc;
 }
 
+bool identity_registry_is_valid(const BmsIdentityRegistry& registry) {
+    if (registry.count > kBmsIdentityCount) return false;
+    for (uint8_t index = 0; index < registry.count; ++index) {
+        const BmsIdentity& identity = registry.identities[index];
+        if (identity.slot < kFirstBmsDeviceSlot) return false;
+        for (uint8_t other = 0; other < index; ++other) {
+            if (identity.slot == registry.identities[other].slot) return false;
+        }
+    }
+    return true;
+}
+
+void load_bms_identities() {
+    BmsIdentityRegistry loaded = {};
+    size_t size = sizeof(loaded);
+    const esp_err_t result = nvs_get_blob(history_nvs_handle, "bmsIds", &loaded,
+                                          &size);
+    if (result == ESP_OK && size == sizeof(loaded) &&
+        identity_registry_is_valid(loaded)) {
+        bms_identities = loaded;
+        return;
+    }
+    if (result != ESP_ERR_NVS_NOT_FOUND && result != ESP_OK)
+        ESP_LOGW(TAG, "load BMS identities: %s", esp_err_to_name(result));
+    bms_identities = {};
+}
+
+bool save_bms_identities() {
+    const esp_err_t result = nvs_set_blob(history_nvs_handle, "bmsIds",
+                                          &bms_identities,
+                                          sizeof(bms_identities));
+    if (result != ESP_OK || nvs_commit(history_nvs_handle) != ESP_OK) {
+        ESP_LOGW(TAG, "save BMS identities failed");
+        return false;
+    }
+    return true;
+}
+
+uint8_t bms_slot_for_current_peer() {
+    uint8_t address[6] = {};
+    if (!bms_ble_peer_address_copy(address)) return kLegacyDeviceSlot;
+    for (uint8_t index = 0; index < bms_identities.count; ++index) {
+        if (std::memcmp(bms_identities.identities[index].address, address,
+                        sizeof(address)) == 0)
+            return bms_identities.identities[index].slot;
+    }
+    if (bms_identities.count >= kBmsIdentityCount) {
+        ESP_LOGW(TAG, "BMS identity registry full; using legacy tag");
+        return kLegacyDeviceSlot;
+    }
+    BmsIdentity& identity = bms_identities.identities[bms_identities.count];
+    identity.slot = static_cast<uint8_t>(kFirstBmsDeviceSlot + bms_identities.count);
+    std::memcpy(identity.address, address, sizeof(address));
+    ++bms_identities.count;
+    if (!save_bms_identities()) {
+        --bms_identities.count;
+        return kLegacyDeviceSlot;
+    }
+    ESP_LOGI(TAG, "registered BMS slot=%u address=%02x:%02x:%02x:%02x:%02x:%02x",
+             identity.slot, address[5], address[4], address[3], address[2],
+             address[1], address[0]);
+    return identity.slot;
+}
+
+const char* influx_device_tag(uint8_t slot, char (&tag)[24]) {
+    if (slot >= kFirstBmsDeviceSlot) {
+        for (uint8_t index = 0; index < bms_identities.count; ++index) {
+            const BmsIdentity& identity = bms_identities.identities[index];
+            if (identity.slot != slot) continue;
+            std::snprintf(tag, sizeof(tag), "jk_bms_%02x%02x%02x%02x%02x%02x",
+                          identity.address[5], identity.address[4],
+                          identity.address[3], identity.address[2],
+                          identity.address[1], identity.address[0]);
+            return tag;
+        }
+    }
+    return device_id;
+}
+
 bool valid_header(const SectorHeader& header, uint32_t sector_index) {
     return header.magic == kSectorMagic &&
            header.generation % kSectorCount == sector_index &&
@@ -112,7 +210,7 @@ bool valid_header(const SectorHeader& header, uint32_t sector_index) {
 
 bool valid_record(const HistoryRecord& record) {
     return record.timestamp >= kEarliestValidEpoch && record.soc <= 100 &&
-           record.flags == 1 &&
+           record.flags != 0 &&
            record.crc == crc16(&record, offsetof(HistoryRecord, crc));
 }
 
@@ -360,12 +458,14 @@ bool upload_batch() {
             ++corrupt;
             continue;
         }
+        char bms_tag[24] = {};
         const int written = std::snprintf(
             body + used, kUploadBodyBytes - used,
             "gogo_bms,device=%s voltage_v=%.2f,power_w=%di,soc_percent=%ui,"
             "battery_temp_1_c=%.1f,battery_temp_2_c=%.1f,mos_temp_c=%.1f,"
             "cell_diff_mv=%ui %" PRIu32 "\n",
-            device_id, record.voltage_centi_v / 100.0f,
+            influx_device_tag(record.flags, bms_tag),
+            record.voltage_centi_v / 100.0f,
             static_cast<int>(record.power_w), static_cast<unsigned>(record.soc),
             record.battery_temp_1_deci_c / 10.0f,
             record.battery_temp_2_deci_c / 10.0f,
@@ -525,6 +625,7 @@ esp_err_t bms_history_init(const Settings& settings) {
     log_upload_configuration(upload_settings);
     ESP_RETURN_ON_ERROR(nvs_open(kNvsNamespace, NVS_READWRITE, &history_nvs_handle), TAG,
                         "open history metadata");
+    load_bms_identities();
     ESP_RETURN_ON_ERROR(scan_partition(), TAG, "scan history partition");
 
     uint32_t cursor = oldest_sequence.load();
@@ -590,7 +691,9 @@ bool bms_history_record(const BmsData& data) {
         std::lround(data.temperature_c[2] * 10.0f), INT16_MIN, INT16_MAX));
     record.cell_diff_mv = static_cast<uint16_t>(std::clamp<long>(
         std::lround(data.cell_diff_mv), 0, UINT16_MAX));
-    record.flags = 1;
+    // Slot 1 preserves the old GOGO-MAC tag for records created before this
+    // firmware or during the rare interval before a peer address is available.
+    record.flags = bms_slot_for_current_peer();
     inflight_records.fetch_add(1);
     if (xQueueSend(record_queue, &record, 0) == pdTRUE) return true;
     inflight_records.fetch_sub(1);

@@ -33,7 +33,9 @@ esp_netif_t* ap_netif;
 std::atomic_bool initialized;
 std::atomic_bool wifi_started;
 std::atomic_bool sta_connected;
+std::atomic_bool sta_associated;
 std::atomic_bool sta_connecting;
+std::atomic_bool sta_profile_ready;
 std::atomic_int64_t sta_connect_started_us;
 std::atomic_bool ap_running;
 std::atomic_bool sta_enabled;
@@ -49,12 +51,25 @@ std::atomic_uint8_t last_success_profile;
 esp_timer_handle_t reconnect_timer;
 StaticSemaphore_t profile_lock_storage;
 SemaphoreHandle_t profile_lock;
+StaticSemaphore_t radio_lock_storage;
+SemaphoreHandle_t radio_lock;
 WifiProfile saved_profiles[APP_WIFI_PROFILE_COUNT];
 char sta_ip[16] = "0.0.0.0";
 char sta_ipv6[46] = "::";
 char ap_ip[16] = "0.0.0.0";
 char sta_ssid[33] = "";
 char ap_password[65] = "12345678";
+
+// App calls, Wi-Fi events and the retry timer share the same driver. Keep the
+// complete mode/config/connect transaction serialized, including early errors.
+// Lock order: radio_lock before profile_lock; driver events are asynchronous.
+class RadioGuard {
+public:
+    RadioGuard() { xSemaphoreTake(radio_lock, portMAX_DELAY); }
+    ~RadioGuard() { xSemaphoreGive(radio_lock); }
+    RadioGuard(const RadioGuard&) = delete;
+    RadioGuard& operator=(const RadioGuard&) = delete;
+};
 
 wifi_ps_type_t wifi_power_save(NetworkStaPowerSave value) {
     switch (value) {
@@ -67,6 +82,7 @@ wifi_ps_type_t wifi_power_save(NetworkStaPowerSave value) {
 
 void clear_sta_status() {
     sta_connected = false;
+    sta_associated = false;
     sta_ipv6_ready = false;
     std::strcpy(sta_ip, "0.0.0.0");
     std::strcpy(sta_ipv6, "::");
@@ -128,6 +144,7 @@ esp_err_t configure_profile(uint8_t index) {
     config.sta.pmf_cfg.capable = true;
     const esp_err_t result = esp_wifi_set_config(WIFI_IF_STA, &config);
     if (result == ESP_OK) {
+        sta_profile_ready = true;
         active_profile = index;
         strlcpy(sta_ssid, profile.ssid, sizeof(sta_ssid));
         ESP_LOGI(TAG, "selected Wi-Fi profile %u: %s",
@@ -143,7 +160,8 @@ void schedule_reconnect();
 // esp_wifi_connect() is called again while the first attempt is still active,
 // so coalesce those requests here.
 esp_err_t connect_sta() {
-    if (!sta_enabled || sta_connected) return ESP_OK;
+    if (!wifi_started || !sta_enabled || !sta_profile_ready ||
+        sta_connected || sta_associated) return ESP_OK;
     if (sta_connecting.exchange(true)) {
         const int64_t elapsed = esp_timer_get_time() - sta_connect_started_us.load();
         if (elapsed < kStaConnectTimeoutUs) return ESP_OK;
@@ -164,6 +182,11 @@ esp_err_t connect_sta() {
 }
 
 void finish_failover_scan() {
+    if (!sta_enabled || !sta_profile_ready || sta_connected ||
+        sta_associated || sta_connecting) {
+        esp_wifi_clear_ap_list();
+        return;
+    }
     uint16_t record_count = 0;
     if (esp_wifi_scan_get_ap_num(&record_count) != ESP_OK) {
         schedule_reconnect();
@@ -220,7 +243,14 @@ void finish_failover_scan() {
 }
 
 void reconnect_timer_callback(void*) {
-    if (!initialized || !sta_enabled) return;
+    if (!initialized) return;
+    RadioGuard guard;
+    if (!sta_enabled || !sta_profile_ready || sta_connected || sta_associated) return;
+    // A queued retry must not start a scan during an existing association.
+    if (sta_connecting) {
+        if (connect_sta() != ESP_OK) schedule_reconnect();
+        return;
+    }
     if (saved_profile_count.load() <= 1) {
         if (connect_sta() != ESP_OK) schedule_reconnect();
         return;
@@ -237,7 +267,7 @@ void reconnect_timer_callback(void*) {
 }
 
 void schedule_reconnect() {
-    if (!sta_enabled) return;
+    if (!sta_enabled || !sta_profile_ready) return;
     const uint32_t delay_ms = reconnect_delay_ms.load();
     esp_timer_stop(reconnect_timer);
     if (esp_timer_start_once(reconnect_timer, static_cast<uint64_t>(delay_ms) * 1000) == ESP_OK) {
@@ -247,6 +277,7 @@ void schedule_reconnect() {
 }
 
 void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
+    RadioGuard guard;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         reconnect_delay_ms = 1000;
         if (sta_enabled && connect_sta() != ESP_OK) schedule_reconnect();
@@ -257,6 +288,8 @@ void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
         }
     }
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        if (!sta_enabled || !sta_profile_ready) return;
+        sta_associated = true;
         sta_connecting = false;
         // esp_netif does not create a link-local IPv6 address automatically
         // for every STA setup.  Request one on each association so the UI
@@ -272,6 +305,7 @@ void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
         clear_sta_status();
         schedule_reconnect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        if (!sta_enabled || !sta_profile_ready) return;
         const auto* event = static_cast<ip_event_got_ip_t*>(data);
         esp_ip4addr_ntoa(&event->ip_info.ip, sta_ip, sizeof(sta_ip));
         sta_connected = true;
@@ -282,6 +316,7 @@ void event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
         start_sntp();
         ESP_LOGI(TAG, "STA address: %s", sta_ip);
     } else if (base == IP_EVENT && id == IP_EVENT_GOT_IP6) {
+        if (!sta_enabled || !sta_profile_ready) return;
         const auto* event = static_cast<ip_event_got_ip6_t*>(data);
         inet6_ntoa_r(event->ip6_info.ip, sta_ipv6, sizeof(sta_ipv6));
         sta_ipv6_ready = true;
@@ -331,6 +366,7 @@ esp_err_t apply_radio_state(bool profiles_changed,
 
     if (!want_ap && !want_sta) {
         sta_enabled = false;
+        sta_profile_ready = false;
         sta_connecting = false;
         failover_scan_pending = false;
         esp_timer_stop(reconnect_timer);
@@ -345,8 +381,21 @@ esp_err_t apply_radio_state(bool profiles_changed,
 
     const wifi_mode_t desired_mode = want_ap && want_sta ? WIFI_MODE_APSTA
         : want_sta ? WIFI_MODE_STA : WIFI_MODE_AP;
+    const bool prepare_sta = want_sta && (!had_sta || profiles_changed || !sta_profile_ready);
     sta_enabled = want_sta;
+    if (prepare_sta) {
+        // Invalidate the old profile before set_mode can emit STA_START.
+        sta_profile_ready = false;
+        esp_timer_stop(reconnect_timer);
+        if (failover_scan_pending.exchange(false)) esp_wifi_scan_stop();
+        if (had_sta) {
+            ESP_RETURN_ON_ERROR(esp_wifi_disconnect(), TAG, "disconnect before STA profile update");
+        }
+        sta_connecting = false;
+        clear_sta_status();
+    }
     if (!want_sta) {
+        sta_profile_ready = false;
         sta_connecting = false;
         failover_scan_pending = false;
         esp_timer_stop(reconnect_timer);
@@ -374,30 +423,20 @@ esp_err_t apply_radio_state(bool profiles_changed,
         if (want_ap && !had_ap) {
             ESP_RETURN_ON_ERROR(configure_ap(), TAG, "enable SoftAP");
         }
-        if (want_sta && !had_sta) {
-            // Adding STA to an already-running APSTA radio emits
-            // WIFI_EVENT_STA_START. Its handler owns the first connect; a
-            // second immediate esp_wifi_connect() races that event and makes
-            // the driver report "sta is connecting".
+        if (prepare_sta) {
+            // The event loop cannot connect until this transaction releases
+            // radio_lock, and a failed configuration leaves the gate closed.
             ESP_RETURN_ON_ERROR(configure_profile(last_success_profile.load()), TAG,
                                 "apply STA profile");
-        } else if (want_sta && profiles_changed) {
-            // Stop any in-flight association before replacing the STA
-            // credentials. esp_wifi_set_config() otherwise returns
-            // ESP_ERR_WIFI_STATE while the driver is still connecting.
-            esp_wifi_disconnect();
-            esp_timer_stop(reconnect_timer);
-            ESP_RETURN_ON_ERROR(configure_profile(last_success_profile.load()), TAG,
-                                "apply STA profile");
-            sta_connecting = false;
-            const esp_err_t connect_result = connect_sta();
-            if (connect_result != ESP_OK) return connect_result;
         }
     }
 
     if (want_sta) {
         ESP_RETURN_ON_ERROR(esp_wifi_set_ps(wifi_power_save(power_save)), TAG,
                             "set STA power save");
+        // Works for both early and late STA_START delivery; connect_sta()
+        // coalesces the event's request with this explicit post-config request.
+        ESP_RETURN_ON_ERROR(connect_sta(), TAG, "connect configured STA");
     }
     if (current_mode != desired_mode || profiles_changed || !started) {
         ESP_LOGI(TAG, "runtime mode=%s, STA power-save=%d",
@@ -413,7 +452,8 @@ esp_err_t apply_radio_state(bool profiles_changed,
 esp_err_t network_init(const Settings& settings) {
     if (!initialized) {
         profile_lock = xSemaphoreCreateMutexStatic(&profile_lock_storage);
-        if (!profile_lock) return ESP_ERR_NO_MEM;
+        radio_lock = xSemaphoreCreateMutexStatic(&radio_lock_storage);
+        if (!profile_lock || !radio_lock) return ESP_ERR_NO_MEM;
         ESP_ERROR_CHECK(esp_netif_init());
         esp_err_t result = esp_event_loop_create_default();
         if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) return result;
@@ -447,6 +487,7 @@ esp_err_t network_init(const Settings& settings) {
 
 esp_err_t network_apply(const Settings& settings) {
     if (!initialized) return ESP_ERR_INVALID_STATE;
+    RadioGuard guard;
     WifiProfile next_profiles[APP_WIFI_PROFILE_COUNT] = {};
     uint8_t profile_count = 0;
     const uint8_t requested_count = std::min<uint8_t>(
@@ -480,13 +521,25 @@ esp_err_t network_apply(const Settings& settings) {
 
 esp_err_t network_set_sta_active(bool active, NetworkStaPowerSave power_save) {
     if (!initialized) return ESP_ERR_INVALID_STATE;
+    RadioGuard guard;
     sta_requested = active;
-    return apply_radio_state(false, power_save);
+    const esp_err_t result = apply_radio_state(false, power_save);
+    if (result != ESP_OK && active) {
+        // The app will mark this session inactive. Cancel partial STA startup
+        // too, so background retries cannot outlive the failed session.
+        sta_requested = false;
+        const esp_err_t cleanup_result = apply_radio_state(false, power_save);
+        if (cleanup_result != ESP_OK)
+            ESP_LOGW(TAG, "cancel failed STA session: %s", esp_err_to_name(cleanup_result));
+    }
+    return result;
 }
 
 void network_stop() {
     if (!initialized) return;
+    RadioGuard guard;
     sta_enabled = false;
+    sta_profile_ready = false;
     sta_connecting = false;
     sta_requested = false;
     failover_scan_pending = false;

@@ -704,6 +704,9 @@ esp_err_t web_server_start() {
     // A browser opening the captive portal can request them in quick
     // succession; 6 KiB is not enough for the HTTP handler call chain.
     config.stack_size = 10240;
+    // LittleFS reads temporarily disable the Flash cache. ESP-IDF requires
+    // the task initiating such a read to have its stack in internal RAM, so
+    // do not move the HTTP server task stack to PSRAM here.
     config.max_uri_handlers = 20;
     ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "start server");
     const httpd_uri_t index = {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = nullptr};

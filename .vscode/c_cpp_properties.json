@@ -6,10 +6,7 @@
       "intelliSenseMode": "linux-gcc-x64",
       "cStandard": "c17",
       "cppStandard": "gnu++26",
-      // Per-file flags for everything that CMake actually compiles.
-      "compileCommands": "${workspaceFolder}/build-16m/compile_commands.json",
-      // Fallback paths for files that are not part of the firmware build
-      // (for example the unity tests), which have no entry in the database.
+      "compileCommands": "c:\\Users\\Escape\\Desktop\\CodeWork\\ESP32-GOGO\\build-16m\\compile_commands.json",
       "includePath": [
         "${workspaceFolder}/components/**/include",
         "${workspaceFolder}/main",

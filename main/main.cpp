@@ -51,6 +51,7 @@ constexpr uint8_t kBrightnessOptions[] = {25, 50, 75, 100};
 constexpr uint8_t kGpsRateOptions[] = {1, 2, 5, 10};
 constexpr uint16_t kSlideshowOptions[] = {5, 10, 20, 30, 60};
 constexpr uint32_t kClockWifiRefreshMs = 30 * 60 * 1000UL;
+constexpr uint32_t kClockWifiStartRetryMs = 10000;
 constexpr uint32_t kClockWifiMinSessionMs = 15000;
 constexpr uint32_t kClockWifiMaxSessionMs = 60000;
 constexpr uint32_t kClockWifiHistoryMaxSessionMs = 5 * 60 * 1000UL;
@@ -269,7 +270,7 @@ void request_clock_wifi_refresh(uint32_t current_ms) {
         ESP_LOGW(TAG, "start clock Wi-Fi session: %s", esp_err_to_name(result));
         bms_history_end_upload_window();
         wifi_session_active = false;
-        next_clock_wifi_refresh_ms = current_ms + kClockWifiRefreshMs;
+        next_clock_wifi_refresh_ms = current_ms + kClockWifiStartRetryMs;
         return;
     }
     sync_web_server();

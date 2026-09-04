@@ -22,6 +22,8 @@ FONT_PATH = TOOL_DIR / "fonts" / "Alibaba-PuHuiTi-Regular.ttf"
 OUTPUT_PATTERN = "lv_font_jkbms_{size}.c"
 SOURCES = (
     ROOT / "components" / "ui" / "app_ui.cpp",
+    ROOT / "components" / "ui" / "ui_clock.cpp",
+    ROOT / "components" / "ui" / "ui_bms.cpp",
     ROOT / "main" / "main.cpp",
 )
 EXTRA_GLYPHS = (

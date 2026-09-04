@@ -18,8 +18,8 @@
 
 #define BOARD_GPS_UART UART_NUM_1
 #define BOARD_GPS_RX   GPIO_NUM_40
-#define BOARD_GPS_TX   GPIO_NUM_48
-#define BOARD_GPS_EN   GPIO_NUM_41
+#define BOARD_GPS_TX   GPIO_NUM_48  // MCU TX -> GNSS module RXD. ESP-IDF may log a benign "GPIO 48 is not usable" reservation warning; TX still routes and works.
+#define BOARD_GPS_EN   GPIO_NUM_41  // DX-GP22 ON/OFF: low shuts down receiver; does not switch external VDD/VBAT.
 #define BOARD_GPS_EN_ACTIVE_LEVEL 1
 
 #define BOARD_BUTTON_LONG_MS      800

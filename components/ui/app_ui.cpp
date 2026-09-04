@@ -182,6 +182,28 @@ enum class WeatherIcon : uint8_t {
 bool ready = false;
 Page activePage = Page::NONE;
 
+// The page indicator belongs to the top layer, not to an individual screen.
+// It therefore remains physically still while the content screens slide below
+// it; only the selected dot changes appearance.
+constexpr uint8_t MAX_PAGE_DOTS = 4;
+constexpr int16_t PAGE_DOT_Y = 307;
+constexpr int16_t PAGE_DOT_GAP = 15;
+lv_obj_t* pageIndicator = nullptr;
+lv_obj_t* pageDots[MAX_PAGE_DOTS]{};
+
+// Like the page dots, the status bar is a top-layer overlay.  Legacy page
+// headers remain underneath during the migration, but are fully covered so
+// titles and connection glyphs never move with a content-screen transition.
+struct StatusBarUi {
+  lv_obj_t* root = nullptr;
+  lv_obj_t* title[2]{};
+  lv_obj_t* wifi = nullptr;
+  lv_obj_t* gps = nullptr;
+  lv_obj_t* ble = nullptr;
+  uint8_t visibleTitle = 0;
+  const char* currentTitle = nullptr;
+} statusBar;
+
 // These live on lv_layer_top(), rather than on an individual screen, so page
 // changes never make the physical-button feedback disappear mid-press.
 lv_obj_t* keyHoldOverlay = nullptr;
@@ -192,6 +214,7 @@ bool keyHoldVisible = false;
 int32_t keyHoldValue = -1;
 int32_t keyHoldLongValue = 0;
 
+#include "ui_fwd.h"
 struct HomeUi {
   lv_obj_t* screen = nullptr;
   lv_obj_t* statusWifi = nullptr;
@@ -237,13 +260,6 @@ struct RainUi {
 
 // Map an hourly precipitation amount (mm) to an intensity color.
 // Thresholds follow China's hourly rainfall-intensity classes.
-static lv_color_t rainIntensityColor(float mm) {
-  if (mm < 0.1f) return C_FAINT;   // 无雨 / 微量
-  if (mm <= 2.5f) return C_GREEN;  // 小雨
-  if (mm <= 8.0f) return C_YELLOW; // 中雨
-  if (mm <= 16.0f) return C_ORANGE;// 大雨
-  return C_RED;                    // 暴雨
-}
 
 struct InstrumentUi {
   lv_obj_t* screen = nullptr;
@@ -542,35 +558,122 @@ bool uiFontSupports(const char* text) {
   return true;
 }
 
-void addPageDots(lv_obj_t* parent, uint8_t selected, uint8_t count = 4) {
-  // Keep the indicator centered regardless of an application's page count.
-  const int span = count > 0 ? (count - 1) * 15 + 8 : 0;
+lv_obj_t* iconPart(lv_obj_t* parent, int x, int y, int w, int h,
+                   lv_color_t color, int radius);
+
+void updatePageIndicator(uint8_t selected, uint8_t count) {
+  count = std::min<uint8_t>(count, MAX_PAGE_DOTS);
+  if (!pageIndicator) {
+    pageIndicator = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(pageIndicator);
+    lv_obj_set_size(pageIndicator, SCREEN_W, SCREEN_H);
+    lv_obj_clear_flag(pageIndicator, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(pageIndicator, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(pageIndicator, LV_OBJ_FLAG_HIDDEN);
+    for (uint8_t i = 0; i < MAX_PAGE_DOTS; ++i) {
+      lv_obj_t* dot = lv_obj_create(pageIndicator);
+      lv_obj_remove_style_all(dot);
+      lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+      pageDots[i] = dot;
+    }
+  }
+  if (!count) {
+    lv_obj_add_flag(pageIndicator, LV_OBJ_FLAG_HIDDEN);
+    return;
+  }
+
+  selected = std::min<uint8_t>(selected, count - 1);
+  const int span = (count - 1) * PAGE_DOT_GAP + 6;
   const int start = (SCREEN_W - span) / 2;
-  for (uint8_t i = 0; i < count; ++i) {
-    lv_obj_t* dot = lv_obj_create(parent);
-    lv_obj_remove_style_all(dot);
-    lv_obj_set_pos(dot, start + i * 15, i == selected ? 307 : 308);
-    lv_obj_set_size(dot, i == selected ? 8 : 6, i == selected ? 8 : 6);
-    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(dot, i == selected ? C_WHITE : C_DOT_INACTIVE, 0);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(pageIndicator, LV_OBJ_FLAG_HIDDEN);
+  for (uint8_t i = 0; i < MAX_PAGE_DOTS; ++i) {
+    lv_obj_t* dot = pageDots[i];
+    if (i >= count) {
+      lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
+      continue;
+    }
+    const bool isSelected = i == selected;
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(dot, start + i * PAGE_DOT_GAP, PAGE_DOT_Y + 1);
+    lv_obj_set_size(dot, 6, 6);
+    lv_obj_set_style_bg_color(dot, isSelected ? C_WHITE : C_DOT_INACTIVE, 0);
+    lv_obj_set_style_bg_opa(dot, isSelected ? LV_OPA_COVER : LV_OPA_50, 0);
   }
 }
 
-void loadPage(lv_obj_t* screen, Page page) {
+void setObjectOpacity(void* target, int32_t opacity) {
+  lv_obj_set_style_opa(static_cast<lv_obj_t*>(target), opacity, 0);
+}
+
+void animateObjectOpacity(lv_obj_t* object, lv_opa_t from, lv_opa_t to) {
+  lv_anim_del(object, setObjectOpacity);
+  lv_obj_set_style_opa(object, from, 0);
+  lv_anim_t animation;
+  lv_anim_init(&animation);
+  lv_anim_set_var(&animation, object);
+  lv_anim_set_values(&animation, from, to);
+  lv_anim_set_duration(&animation, 140);
+  lv_anim_set_path_cb(&animation, lv_anim_path_ease_out);
+  lv_anim_set_exec_cb(&animation, setObjectOpacity);
+  lv_anim_start(&animation);
+}
+
+void updateStatusBarIcons(bool wifiConnected, bool gpsActive, bool bleActive) {
+  if (!statusBar.root) return;
+  lv_obj_set_style_text_color(statusBar.wifi,
+                              wifiConnected ? C_WHITE : C_FAINT, 0);
+  lv_obj_set_style_text_color(statusBar.gps,
+                              gpsActive ? C_WHITE : C_FAINT, 0);
+  lv_obj_set_style_text_color(statusBar.ble,
+                              bleActive ? C_WHITE : C_FAINT, 0);
+}
+
+void updateStatusBar(const char* title) {
+  if (!statusBar.root) {
+    statusBar.root = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(statusBar.root);
+    lv_obj_set_size(statusBar.root, SCREEN_W, 22);
+    lv_obj_set_style_bg_color(statusBar.root, C_BG, 0);
+    lv_obj_set_style_bg_opa(statusBar.root, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(statusBar.root, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(statusBar.root, LV_OBJ_FLAG_CLICKABLE);
+    for (lv_obj_t*& label : statusBar.title) {
+      label = createLabel(statusBar.root, &lv_font_jkbms_12, C_WHITE,
+                          8, 5, 150, LV_TEXT_ALIGN_LEFT);
+      lv_obj_set_style_opa(label, LV_OPA_TRANSP, 0);
+    }
+    statusBar.wifi = createLabel(statusBar.root, &lv_font_montserrat_10,
+                                 C_FAINT, 174, 5, 16, LV_TEXT_ALIGN_CENTER);
+    statusBar.gps = createLabel(statusBar.root, &lv_font_montserrat_10,
+                                C_FAINT, 194, 5, 16, LV_TEXT_ALIGN_CENTER);
+    statusBar.ble = createLabel(statusBar.root, &lv_font_montserrat_10,
+                                C_FAINT, 214, 5, 16, LV_TEXT_ALIGN_CENTER);
+    lv_label_set_text(statusBar.wifi, LV_SYMBOL_WIFI);
+    lv_label_set_text(statusBar.gps, LV_SYMBOL_GPS);
+    lv_label_set_text(statusBar.ble, LV_SYMBOL_BLUETOOTH);
+  }
+  if (!statusBar.currentTitle || std::strcmp(statusBar.currentTitle, title) != 0) {
+    const uint8_t next = statusBar.visibleTitle ^ 1;
+    lv_label_set_text(statusBar.title[next], title);
+    animateObjectOpacity(statusBar.title[statusBar.visibleTitle], LV_OPA_COVER,
+                         LV_OPA_TRANSP);
+    animateObjectOpacity(statusBar.title[next], LV_OPA_TRANSP, LV_OPA_COVER);
+    statusBar.visibleTitle = next;
+    statusBar.currentTitle = title;
+  }
+  updateStatusBarIcons(wifiStaConnected(), gpsGetState().valid, false);
+}
+
+void loadPage(lv_obj_t* screen, Page page, uint8_t selected, uint8_t count,
+              const char* title) {
+  updatePageIndicator(selected, count);
+  updateStatusBar(title);
   // NAS has three physical screens under one AppPage. Do not suppress their
   // transition merely because the logical page category is unchanged.
   if (activePage == page && lv_screen_active() == screen) return;
-  // The cell page has a dense 24-card grid. Rendering two full screens during
-  // a slide animation can hold the LVGL task long enough to starve IDLE1.
-  if (page == Page::CELLS) {
-    lv_screen_load(screen);
-    activePage = page;
-    return;
-  }
-  const lv_screen_load_anim_t animation =
-      page == Page::HOME ? LV_SCR_LOAD_ANIM_FADE_IN : LV_SCR_LOAD_ANIM_MOVE_LEFT;
-  lv_screen_load_anim(screen, animation, page == Page::HOME ? 160 : 190, 0, false);
+  constexpr lv_screen_load_anim_t animation = LV_SCR_LOAD_ANIM_MOVE_LEFT;
+  constexpr uint32_t animationDurationMs = 190;
+  lv_screen_load_anim(screen, animation, animationDurationMs, 0, false);
   activePage = page;
 }
 
@@ -696,27 +799,7 @@ void drawLine(uint16_t* pixels, int width, int height,
   }
 }
 
-WeatherIcon iconForCode(uint8_t code) {
-  if (code == 0) return WeatherIcon::SUN;
-  if (code <= 2) return WeatherIcon::PARTLY;
-  if (code == 3) return WeatherIcon::CLOUD;
-  if (code <= 48) return WeatherIcon::FOG;
-  if (code <= 57) return WeatherIcon::DRIZZLE;
-  if (code <= 67) return WeatherIcon::RAIN;
-  if (code <= 77) return WeatherIcon::SNOW;
-  if (code <= 82) return WeatherIcon::SHOWERS;
-  if (code <= 86) return WeatherIcon::SNOW_SHOWERS;
-  return WeatherIcon::THUNDER;
-}
 
-const char* mediaForCode(uint8_t code) {
-  if (code == 0) return "sunny";
-  if (code <= 3) return "cloudy";
-  if (code <= 48) return "fog";
-  if (code <= 67 || (code >= 80 && code <= 82)) return "rain";
-  if ((code >= 71 && code <= 77) || (code >= 85 && code <= 86)) return "snow";
-  return "thunder";
-}
 
 lv_obj_t* iconPart(lv_obj_t* parent, int x, int y, int w, int h,
                    lv_color_t color, int radius = LV_RADIUS_CIRCLE) {
@@ -730,334 +813,20 @@ lv_obj_t* iconPart(lv_obj_t* parent, int x, int y, int w, int h,
   return part;
 }
 
-void addCloud(lv_obj_t* root, lv_color_t color, int y = 6) {
-  iconPart(root, 2, y + 5, 16, 8, color, 4);
-  iconPart(root, 4, y + 2, 8, 8, color);
-  iconPart(root, 9, y, 8, 9, color);
-}
 
-void rebuildWeatherIcon(lv_obj_t* root, uint8_t weatherCode) {
-  if (!root) return;
-  lv_obj_clean(root);
-  const WeatherIcon icon = iconForCode(weatherCode);
-  if (icon == WeatherIcon::SUN || icon == WeatherIcon::PARTLY) {
-    iconPart(root, 2, 3, 10, 10, C_YELLOW);
-    iconPart(root, 6, 0, 2, 2, C_YELLOW, 1);
-    iconPart(root, 0, 7, 2, 2, C_YELLOW, 1);
-  }
-  if (icon == WeatherIcon::PARTLY) addCloud(root, C_WHITE, 7);
-  if (icon == WeatherIcon::CLOUD) addCloud(root, C_WHITE, 4);
-  if (icon == WeatherIcon::FOG) {
-    iconPart(root, 1, 5, 17, 2, C_DIM, 1);
-    iconPart(root, 4, 10, 15, 2, C_WHITE, 1);
-    iconPart(root, 1, 15, 14, 2, C_DIM, 1);
-  }
-  if (icon == WeatherIcon::DRIZZLE || icon == WeatherIcon::RAIN ||
-      icon == WeatherIcon::SHOWERS || icon == WeatherIcon::SNOW ||
-      icon == WeatherIcon::SNOW_SHOWERS || icon == WeatherIcon::THUNDER) {
-    addCloud(root, C_WHITE, 0);
-  }
-  if (icon == WeatherIcon::DRIZZLE) {
-    iconPart(root, 5, 15, 2, 3, C_BLUE, 1);
-    iconPart(root, 12, 16, 2, 3, C_BLUE, 1);
-  } else if (icon == WeatherIcon::RAIN || icon == WeatherIcon::SHOWERS) {
-    iconPart(root, 3, 14, 2, icon == WeatherIcon::SHOWERS ? 7 : 5, C_BLUE, 1);
-    iconPart(root, 9, 15, 2, icon == WeatherIcon::SHOWERS ? 7 : 5, C_BLUE, 1);
-    iconPart(root, 15, 14, 2, icon == WeatherIcon::SHOWERS ? 7 : 5, C_BLUE, 1);
-  } else if (icon == WeatherIcon::SNOW || icon == WeatherIcon::SNOW_SHOWERS) {
-    lv_obj_t* snow = createLabel(root, &lv_font_montserrat_14, C_WHITE, 2, 10, 18, LV_TEXT_ALIGN_CENTER);
-    lv_label_set_text(snow, icon == WeatherIcon::SNOW ? "*  *" : "***");
-  } else if (icon == WeatherIcon::THUNDER) {
-    lv_obj_t* bolt = createLabel(root, &lv_font_montserrat_14, C_YELLOW, 4, 10, 14, LV_TEXT_ALIGN_CENTER);
-    lv_label_set_text(bolt, "!");
-  }
-}
 
-void makeFallbackMedia(uint8_t code) {
-  if (!home.mediaPixels) return;
-  const uint16_t top = code == 0 ? rgb565(30, 25, 5) : rgb565(5, 8, 7);
-  const uint16_t bottom = code >= 95 ? rgb565(28, 3, 3) : rgb565(0, 0, 0);
-  for (int y = 0; y < MEDIA_H; ++y) {
-    const uint16_t color = lerp565(top, bottom, y / float(MEDIA_H - 1));
-    std::fill(home.mediaPixels + y * MEDIA_W,
-              home.mediaPixels + (y + 1) * MEDIA_W, color);
-  }
-}
 
-void loadWeatherMedia(uint8_t code) {
-  if (home.mediaCode == code || !home.mediaPixels) return;
-  makeFallbackMedia(code);
-  bool loaded = false;
-  const char* base = mediaForCode(code);
-  const uint8_t variants = strcmp(base, "sunny") == 0 ? 4 :
-                           strcmp(base, "cloudy") == 0 ? 3 :
-                           strcmp(base, "rain") == 0 ||
-                           strcmp(base, "thunder") == 0 ||
-                           strcmp(base, "fog") == 0 ? 3 :
-                           strcmp(base, "snow") == 0 ? 2 : 1;
-  const uint8_t variant = variants > 1 ? esp_random() % variants : 0;
-  char path[96];
-  if (variant == 0) {
-    snprintf(path, sizeof(path), "/littlefs/weather/%s.r565", base);
-  } else {
-    snprintf(path, sizeof(path), "/littlefs/weather/%s_%u.r565", base,
-             variant);
-  }
-  FILE* file = fopen(path, "rb");
-  if (file) {
-    uint8_t header[12]{};
-    fseek(file, 0, SEEK_END);
-    const long fileSize = ftell(file);
-    rewind(file);
-    if (fileSize == 12 + MEDIA_W * MEDIA_H * 2 &&
-        fread(header, 1, sizeof(header), file) == sizeof(header) &&
-        memcmp(header, "R565", 4) == 0 &&
-        (header[4] | (header[5] << 8)) == MEDIA_W &&
-        (header[6] | (header[7] << 8)) == MEDIA_H) {
-      loaded = fread(home.mediaPixels, 1, MEDIA_W * MEDIA_H * 2, file) ==
-               MEDIA_W * MEDIA_H * 2;
-    }
-    fclose(file);
-  }
-  if (!loaded) {
-    ESP_LOGD(TAG, "weather media %s unavailable; using generated fallback",
-             base);
-  }
-  home.mediaCode = code;
-  lv_obj_invalidate(home.media);
-}
 
-void updateHomeWeatherMetrics(const ClockView& view) {
-  static const char* titles[6] = {
-      "体感温度", "空气质量", "阵风", "气压", "云量", "能见度"};
-  char values[6][18];
-  if (view.weatherOnline) {
-    snprintf(values[0], sizeof(values[0]), "%.0f°", view.weatherApparentC);
-    if (view.weatherUsAqi >= 0) {
-      snprintf(values[1], sizeof(values[1]), "%d", view.weatherUsAqi);
-    } else {
-      snprintf(values[1], sizeof(values[1]), "-");
-    }
-    snprintf(values[2], sizeof(values[2]), "%.0f", view.weatherWindGustKmh);
-    snprintf(values[3], sizeof(values[3]), "%.0f", view.weatherPressureHpa);
-    snprintf(values[4], sizeof(values[4]), "%u%%", view.weatherCloudCover);
-    snprintf(values[5], sizeof(values[5]), "%.1f", view.weatherVisibilityKm);
-  } else {
-    for (char (&value)[18] : values) snprintf(value, sizeof(value), "-");
-  }
-  static const lv_color_t colors[6] = {C_ORANGE, C_GREEN, C_YELLOW,
-                                       C_WHITE, C_DIM, C_GREEN};
-  for (uint8_t i = 0; i < 6; ++i) {
-    lv_label_set_text(home.weatherMetricValue[i], values[i]);
-    lv_label_set_text(home.weatherMetricTitle[i], titles[i]);
-    lv_obj_set_style_text_color(home.weatherMetricValue[i],
-                                view.weatherOnline ? colors[i] : C_DIM, 0);
-  }
-  if (view.weatherOnline && view.weatherUsAqi >= 0) {
-    const lv_color_t aqiColor = view.weatherUsAqi <= 50 ? C_GREEN
-                              : view.weatherUsAqi <= 100 ? C_YELLOW : C_RED;
-    lv_obj_set_style_text_color(home.weatherMetricValue[1], aqiColor, 0);
-  }
-}
 
-void rebuildLauncherIcon(lv_obj_t* root, uint8_t appId, lv_color_t color) {
-  if (!root) return;
-  lv_obj_clean(root);
-  // AppId values are intentionally kept as wire-format bytes in AppSnapshot,
-  // so this display component remains independent from the app-shell header.
-  switch (appId) {
-    case 1:  // Instrument / BMS
-      iconPart(root, 4, 11, 28, 14, color, 3);
-      iconPart(root, 8, 14, 20, 8, C_CARD, 2);
-      iconPart(root, 14, 7, 8, 4, color, 1);
-      break;
-    case 2:  // Settings
-      iconPart(root, 11, 4, 14, 28, color, 5);
-      iconPart(root, 4, 11, 28, 14, color, 5);
-      iconPart(root, 13, 13, 10, 10, C_CARD, LV_RADIUS_CIRCLE);
-      break;
-    case 3:  // Gallery
-      iconPart(root, 3, 6, 30, 24, color, 4);
-      iconPart(root, 6, 9, 24, 18, C_CARD, 2);
-      iconPart(root, 9, 12, 5, 5, C_YELLOW, LV_RADIUS_CIRCLE);
-      iconPart(root, 9, 22, 15, 2, color, 1);
-      iconPart(root, 18, 19, 8, 5, color, 1);
-      break;
-    case 4:  // NAS
-      iconPart(root, 5, 6, 28, 25, color, 4);
-      iconPart(root, 8, 10, 22, 1, C_CARD, 0);
-      iconPart(root, 8, 18, 22, 1, C_CARD, 0);
-      iconPart(root, 9, 13, 3, 3, C_GREEN, LV_RADIUS_CIRCLE);
-      iconPart(root, 9, 21, 3, 3, C_GREEN, LV_RADIUS_CIRCLE);
-      break;
-    case 5:  // Camera
-      iconPart(root, 4, 11, 29, 18, color, 5);
-      iconPart(root, 10, 7, 10, 5, color, 1);
-      iconPart(root, 13, 14, 11, 11, C_CARD, LV_RADIUS_CIRCLE);
-      iconPart(root, 16, 17, 5, 5, color, LV_RADIUS_CIRCLE);
-      break;
-    default:
-      iconPart(root, 6, 6, 24, 24, color, 6);
-      break;
-  }
-}
 
-uint8_t launcherWrap(uint8_t value, int offset, uint8_t count) {
-  if (!count) return 0;
-  return static_cast<uint8_t>((static_cast<int>(value) + offset + count) % count);
-}
 
-void createHome() {
-  if (home.screen) return;
-  home.screen = createScreen();
-  // Use the same Wi-Fi symbol and footprint as every other page.
-  home.statusWifi = createLabel(home.screen, &lv_font_montserrat_10,
-                                C_FAINT, 174, 5, 16, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(home.statusWifi, LV_SYMBOL_WIFI);
-  home.statusGps = createLabel(home.screen, &lv_font_montserrat_10,
-                               C_FAINT, 194, 5, 16, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(home.statusGps, LV_SYMBOL_GPS);
-  home.statusBle = createLabel(home.screen, &lv_font_montserrat_10,
-                               C_FAINT, 214, 5, 16, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(home.statusBle, LV_SYMBOL_BLUETOOTH);
-  lv_obj_t* homeTitle = createLabel(home.screen, &lv_font_jkbms_12,
-                                    C_WHITE, 7, 5, 130);
-  lv_label_set_text(homeTitle, "时钟");
-
-  // CLOCK hero card: exact 230x150 placement and two-stop LVGL gradient from
-  // the Editor export.  The time label's y=118 is the resolved left_mid+48px
-  // alignment used by the XML screen.
-  home.mediaPanel = createPanel(home.screen, 5, 20, 230, 150, 12);
-  lv_obj_set_style_border_width(home.mediaPanel, 0, 0);
-  lv_obj_set_style_bg_color(home.mediaPanel, lv_color_hex(0x2E3D52), 0);
-  lv_obj_set_style_bg_grad_color(home.mediaPanel, lv_color_hex(0x050508), 0);
-  lv_obj_set_style_bg_grad_dir(home.mediaPanel, LV_GRAD_DIR_VER, 0);
-  home.mediaPixels = allocCanvasPixels(MEDIA_W, MEDIA_H, "weather media");
-  if (home.mediaPixels) {
-    home.media = lv_canvas_create(home.mediaPanel);
-    lv_canvas_set_buffer(home.media, home.mediaPixels, MEDIA_W, MEDIA_H,
-                         LV_COLOR_FORMAT_RGB565);
-    // The Editor card is 230x150 while the source media is 224x164. Keep the
-    // original centered crop and let the card's 12px radius clip the canvas.
-    lv_obj_set_pos(home.media, 0, -7);
-  }
-  makeFallbackMedia(3);
-  home.time = createLabel(home.screen, &lv_font_dashboard_time_48, C_WHITE,
-                          12, 118, 218, LV_TEXT_ALIGN_LEFT);
-
-  // Weather summary row. Values, district and weather icon sit 2px lower than
-  // the humidity icon, whose source asset is deliberately left unchanged.
-  home.location = createLabel(home.screen, &lv_font_jkbms_16, C_WHITE, 5, 176, 94);
-  lv_obj_set_style_text_letter_space(home.location, -1, 0);
-  lv_label_set_long_mode(home.location, LV_LABEL_LONG_DOT);
-  home.weatherIcon = lv_obj_create(home.screen);
-  lv_obj_remove_style_all(home.weatherIcon);
-  lv_obj_set_pos(home.weatherIcon, 104, 173);
-  lv_obj_set_size(home.weatherIcon, 24, 24);
-  home.temperature = createLabel(home.screen, &lv_font_dashboard_metric_20,
-                                 C_WHITE, 129, 174, 34, LV_TEXT_ALIGN_LEFT);
-  home.humidityIcon = lv_image_create(home.screen);
-  lv_image_set_src(home.humidityIcon, &lv_image_dashboard_humidity);
-  lv_obj_set_pos(home.humidityIcon, 166, 171);
-  lv_obj_set_size(home.humidityIcon, 24, 24);
-  home.humidity = createLabel(home.screen, &lv_font_dashboard_metric_20,
-                              C_WHITE, 189, 174, 46, LV_TEXT_ALIGN_RIGHT);
-
-  home.chartPanel = createPanel(home.screen, 5, 198, 230, 116, 12);
-  static constexpr int x[3] = {8, 84, 160};
-  for (uint8_t i = 0; i < 6; ++i) {
-    const int row = i / 3;
-    const int col = i % 3;
-    home.weatherMetricValue[i] = createLabel(home.chartPanel,
-        &lv_font_dashboard_metric_20, C_WHITE, x[col], 10 + row * 52 + (row ? 4 : 0), 66,
-        LV_TEXT_ALIGN_CENTER);
-    home.weatherMetricTitle[i] = createLabel(home.chartPanel,
-        &lv_font_jkbms_12, C_DIM, x[col], 33 + row * 52 + (row ? 4 : 0), 66,
-        LV_TEXT_ALIGN_CENTER);
-  }
-  for (int dividerX : {77, 153}) {
-    iconPart(home.chartPanel, dividerX, 10, 1, 92, C_FAINT, 0);
-  }
-  iconPart(home.chartPanel, 8, 56, 214, 1, C_FAINT, 0);
-
-  // A compact vertical carousel: the selected app has the visual focus while
-  // the adjacent entries remain visible enough to make the next key press
-  // predictable.  It is an overlay, so the regular clock page stays intact.
-  home.launcher = createPanel(home.screen, 12, 330, 216, 164, 18);
-  lv_obj_set_style_bg_color(home.launcher, C_CARD_ALT, 0);
-  for (uint8_t index = 0; index < 3; ++index) {
-    const int y = 7 + index * 50;
-    home.launcherRow[index] = lv_obj_create(home.launcher);
-    lv_obj_remove_style_all(home.launcherRow[index]);
-    lv_obj_set_pos(home.launcherRow[index], 7, y);
-    lv_obj_set_size(home.launcherRow[index], 202, 43);
-    lv_obj_set_style_radius(home.launcherRow[index], 10, 0);
-    home.launcherIcon[index] = lv_obj_create(home.launcherRow[index]);
-    lv_obj_remove_style_all(home.launcherIcon[index]);
-    lv_obj_set_pos(home.launcherIcon[index], 8, 3);
-    lv_obj_set_size(home.launcherIcon[index], 36, 36);
-    home.launcherName[index] = createLabel(home.launcherRow[index],
-                                           &lv_font_jkbms_16, C_WHITE,
-                                           55, 5, 132, LV_TEXT_ALIGN_LEFT);
-    home.launcherHint[index] = createLabel(home.launcherRow[index],
-                                           &lv_font_dashboard_micro_7, C_DIM,
-                                           55, 24, 132, LV_TEXT_ALIGN_LEFT);
-  }
-}
 
 void createHeader(lv_obj_t* screen, const char* title, uint8_t selected);
 
-void createRainPage() {
-  if (rainUi.screen) return;
-  rainUi.screen = createScreen();
-  createHeader(rainUi.screen, "降雨预报", 0);
-  lv_obj_t* hint = createLabel(rainUi.screen, &lv_font_jkbms_12, C_DIM,
-                               8, 28, 224, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(hint, "未来 12 小时 · 概率 / 雨量");
-  for (uint8_t index = 0; index < 12; ++index) {
-    const int column = index % 3;
-    const int row = index / 3;
-    lv_obj_t* card = createPanel(rainUi.screen, 8 + column * 76,
-                                 47 + row * 65, 72, 59, 8);
-    rainUi.card[index] = card;
-    rainUi.time[index] = createLabel(card, &lv_font_jkbms_12, C_DIM,
-                                     4, 3, 64, LV_TEXT_ALIGN_CENTER);
-    rainUi.probability[index] = createLabel(card, &lv_font_dashboard_metric_20,
-                                            C_BLUE, 4, 16, 64, LV_TEXT_ALIGN_CENTER);
-    rainUi.amount[index] = createLabel(card, &lv_font_jkbms_12, C_DIM,
-                                       4, 40, 64, LV_TEXT_ALIGN_CENTER);
-  }
-}
 
-void showRainPage(const ClockView& view) {
-  createRainPage();
-  loadPage(rainUi.screen, Page::HOME);
-  int currentHour = -1;
-  if (view.timeText[0] >= '0' && view.timeText[0] <= '9') {
-    currentHour = (view.timeText[0] - '0') * 10 + (view.timeText[1] - '0');
-  }
-  for (uint8_t index = 0; index < 12; ++index) {
-    if (!view.weatherOnline || index >= view.weatherHourlyCount) {
-      lv_label_set_text(rainUi.time[index], "--:--");
-      lv_label_set_text(rainUi.probability[index], "-");
-      lv_label_set_text(rainUi.amount[index], "- mm");
-      lv_obj_set_style_text_color(rainUi.amount[index], C_DIM, 0);
-      continue;
-    }
-    lv_label_set_text_fmt(rainUi.time[index], "%02d:00",
-                          currentHour < 0 ? index : (currentHour + index) % 24);
-    lv_label_set_text_fmt(rainUi.probability[index], "%u%%",
-                          view.weatherRainProbability[index]);
-    setLabelPrintf(rainUi.amount[index], "%.1f mm",
-                   view.weatherRainMm[index]);
-    const float rainMm = view.weatherRainMm[index];
-    const lv_color_t textColor = rainMm < 0.1f ? C_DIM
-                                                 : rainIntensityColor(rainMm);
-    lv_obj_set_style_text_color(rainUi.amount[index], textColor, 0);
-  }
-}
 
 void createHeader(lv_obj_t* screen, const char* title, uint8_t selected) {
+  (void)selected;
   lv_obj_t* label = createLabel(screen, &lv_font_jkbms_12, C_WHITE, 7, 5, 140);
   lv_label_set_text(label, title);
   lv_obj_t* wifi = createLabel(screen, &lv_font_montserrat_10,
@@ -1071,7 +840,6 @@ void createHeader(lv_obj_t* screen, const char* title, uint8_t selected) {
   lv_obj_t* ble = createLabel(screen, &lv_font_montserrat_10,
                               C_FAINT, 214, 5, 16, LV_TEXT_ALIGN_CENTER);
   lv_label_set_text(ble, LV_SYMBOL_BLUETOOTH);
-  addPageDots(screen, selected);
 }
 
 void drawPowerChart(bool valid);
@@ -1184,7 +952,6 @@ void createInstrument() {
   lv_obj_set_style_radius(instrument.batteryBar, 3, LV_PART_INDICATOR);
   instrument.batteryValue = createLabel(instrument.screen, &lv_font_dashboard_label_12,
                                         C_GREEN, 201, 289, 34, LV_TEXT_ALIGN_RIGHT);
-  addPageDots(instrument.screen, 0);
   drawPowerChart(false);
 }
 
@@ -1267,25 +1034,11 @@ void drawPowerChart(bool valid) {
   lv_obj_invalidate(instrument.chart);
 }
 
-lv_obj_t* legacyDivider(lv_obj_t* parent, int x, int y, int width, int height) {
-  return iconPart(parent, x, y, width, height, lv_color_hex(0x081A0C), 0);
-}
 
-void addLegacyPageDots(lv_obj_t* parent, uint8_t selected) {
-  constexpr int startX = 107;
-  for (uint8_t i = 0; i < 4; ++i) {
-    const uint8_t distance = i > selected ? i - selected : selected - i;
-    const uint8_t value = 255 - distance * 42;
-    iconPart(parent, startX + i * UiLayout::PAGE_DOT_GAP - 3,
-             UiLayout::PAGE_DOTS_Y - 3, 7, 7,
-             lv_color_make(value, value, value));
-  }
-}
 
 lv_obj_t* createPageHeader(lv_obj_t* screen, const char* title,
                              const lv_font_t* titleFont, lv_color_t titleColor,
                              const char* rightText) {
-  iconPart(screen, 7, 7, 5, 5, C_GREEN);
   lv_obj_t* titleLabel = createLabel(screen, titleFont, titleColor, 16, 1, 132);
   lv_label_set_text(titleLabel, title);
   lv_obj_t* right = createLabel(screen, &lv_font_montserrat_10, C_GREEN,
@@ -1306,383 +1059,14 @@ lv_obj_t* createPageHeader(lv_obj_t* screen, const char* title,
   return right;
 }
 
-void updateBmsSocBar(bool valid, uint8_t soc) {
-  if (!bmsUi.socPixels) return;
-  const uint16_t background = rgb565(28, 50, 28);
-  fillCanvas(bmsUi.socPixels, BMS_SOC_W, BMS_SOC_H, background);
-  const int fillWidth = valid
-      ? constrain(static_cast<int>(lroundf(soc * BMS_SOC_W / 100.0f)), 0, BMS_SOC_W)
-      : 0;
-  for (int x = 0; x < fillWidth; ++x) {
-    const uint16_t color = socGradient565(x / float(BMS_SOC_W - 1));
-    int halfHeight = 4;
-    if (x < 4) halfHeight = x;
-    if (fillWidth - 1 - x < 4) halfHeight = std::min(halfHeight, fillWidth - 1 - x);
-    for (int y = 4 - halfHeight; y <= 4 + halfHeight; ++y) {
-      setPixel(bmsUi.socPixels, BMS_SOC_W, BMS_SOC_H, x, y, color);
-    }
-  }
-  lv_obj_invalidate(bmsUi.socBar);
-}
 
-void pushBmsPower(float power) {
-  if (bmsUi.historyCount < BMS_HISTORY_POINTS) {
-    bmsUi.history[bmsUi.historyCount++] = power;
-  } else {
-    memmove(bmsUi.history, bmsUi.history + 1,
-            (BMS_HISTORY_POINTS - 1) * sizeof(float));
-    bmsUi.history[BMS_HISTORY_POINTS - 1] = power;
-  }
-}
 
-void drawBmsChart(bool valid) {
-  if (!bmsUi.chartPixels) return;
-  fillCanvas(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H, rgb565(0, 0, 0));
-  constexpr int plotLeft = 1;
-  constexpr int plotRight = BMS_CHART_W - 2;
-  constexpr int plotTop = 1;
-  constexpr int plotBottom = BMS_CHART_H - 2;
-  auto mapY = [](float power) {
-    const float clipped = constrain(power, -1500.0f, 2200.0f);
-    return plotTop + static_cast<int>(lroundf(
-        (2200.0f - clipped) / 3700.0f * (plotBottom - plotTop)));
-  };
-  const int zeroY = mapY(0.0f);
-  for (int x = plotLeft; x <= plotRight; x += 4) {
-    drawLine(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H,
-             x, zeroY, std::min(x + 1, plotRight), zeroY, rgb565(0, 40, 0));
-  }
-  if (valid && bmsUi.historyCount) {
-    int16_t curve[BMS_CHART_W];
-    std::fill(curve, curve + BMS_CHART_W, static_cast<int16_t>(-1));
-    const uint8_t firstValid = BMS_HISTORY_POINTS - bmsUi.historyCount;
-    for (int x = plotLeft; x <= plotRight; ++x) {
-      const uint8_t globalIndex = static_cast<uint8_t>(
-          (x - plotLeft) * (BMS_HISTORY_POINTS - 1) / (plotRight - plotLeft));
-      if (globalIndex >= firstValid) {
-        curve[x] = mapY(bmsUi.history[globalIndex - firstValid]);
-      }
-    }
-    for (int x = plotLeft + 1; x <= plotRight; ++x) {
-      if (curve[x - 1] < 0 || curve[x] < 0) continue;
-      const float power = 2200.0f -
-          (curve[x] - plotTop) / float(plotBottom - plotTop) * 3700.0f;
-      const uint16_t color = powerChartColor(power);
-      const int fromY = curve[x];
-      const int step = fromY <= zeroY ? 1 : -1;
-      for (int y = fromY; step > 0 ? y <= zeroY : y >= zeroY; y += step) {
-        const float opacity = 0.16f + 0.34f *
-            (1.0f - abs(y - zeroY) / float(std::max(1, abs(fromY - zeroY))));
-        const uint16_t shaded = powerChartColor(power, true);
-        uint16_t& pixel = bmsUi.chartPixels[y * BMS_CHART_W + x];
-        pixel = blend565(pixel, shaded, static_cast<uint8_t>(opacity * 255));
-      }
-      drawSoftLine(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H,
-                   static_cast<float>(x - 1), static_cast<float>(curve[x - 1]),
-                   static_cast<float>(x), static_cast<float>(curve[x]), color);
-    }
-  }
-  lv_obj_invalidate(bmsUi.chart);
-}
 
-void createBms() {
-  if (bmsUi.screen) return;
-  bmsUi.screen = createScreen();
-  bmsUi.headerStatus = createPageHeader(bmsUi.screen, "JK-BMS",
-                                           &lv_font_montserrat_12, C_WHITE,
-                                           "");
-  bmsUi.statusWifi = createLabel(bmsUi.screen, &lv_font_montserrat_10,
-                                 C_FAINT, 174, 5, 16, LV_TEXT_ALIGN_CENTER);
-  bmsUi.statusGps = createLabel(bmsUi.screen, &lv_font_montserrat_10,
-                                C_FAINT, 194, 5, 16, LV_TEXT_ALIGN_CENTER);
-  bmsUi.statusBle = createLabel(bmsUi.screen, &lv_font_montserrat_10,
-                                C_FAINT, 214, 5, 16, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(bmsUi.statusWifi, LV_SYMBOL_WIFI);
-  lv_label_set_text(bmsUi.statusGps, LV_SYMBOL_GPS);
-  lv_label_set_text(bmsUi.statusBle, LV_SYMBOL_BLUETOOTH);
 
-  bmsUi.statePanel = createPanel(bmsUi.screen, UiLayout::STATUS_X,
-                                  UiLayout::STATUS_Y, UiLayout::STATUS_W,
-                                  UiLayout::STATUS_H, UiLayout::STATUS_H / 2);
-  lv_obj_set_style_bg_color(bmsUi.statePanel, C_BG, 0);
-  lv_obj_set_style_border_color(bmsUi.statePanel, C_GREEN, 0);
-  bmsUi.state = createLabel(bmsUi.statePanel, &lv_font_jkbms_12, C_GREEN,
-                            0, 1, UiLayout::STATUS_W, LV_TEXT_ALIGN_CENTER);
 
-  bmsUi.power = createLabel(bmsUi.screen, &lv_font_montserrat_36, C_WHITE,
-                            UiLayout::POWER_VALUE_X, 59, 92, LV_TEXT_ALIGN_LEFT);
-  lv_obj_t* powerUnit = createLabel(bmsUi.screen, &lv_font_montserrat_10, C_DIM,
-                                    UiLayout::POWER_UNIT_X,
-                                    UiLayout::POWER_UNIT_Y, 18);
-  lv_label_set_text(powerUnit, "W");
 
-  bmsUi.chartPixels = allocCanvasPixels(BMS_CHART_W, BMS_CHART_H,
-                                        "BMS power");
-  bmsUi.chartPanel = createPanel(bmsUi.screen, UiLayout::CHART_X,
-                                  UiLayout::CHART_Y, UiLayout::CHART_W,
-                                  UiLayout::CHART_H, UiLayout::CHART_RADIUS);
-  lv_obj_set_style_bg_color(bmsUi.chartPanel, C_BG, 0);
-  lv_obj_set_style_border_width(bmsUi.chartPanel, 0, 0);
-  if (bmsUi.chartPixels) {
-    bmsUi.chart = lv_canvas_create(bmsUi.chartPanel);
-    lv_canvas_set_buffer(bmsUi.chart, bmsUi.chartPixels, BMS_CHART_W,
-                         BMS_CHART_H, LV_COLOR_FORMAT_RGB565);
-    lv_obj_set_pos(bmsUi.chart, 0, 0);
-  }
-  lv_obj_t* chartTop = createLabel(bmsUi.chartPanel, &lv_font_montserrat_8,
-                                   C_DIM, 82, 3, 48, LV_TEXT_ALIGN_RIGHT);
-  lv_label_set_text(chartTop, "+2200W");
-  lv_obj_t* chartBottom = createLabel(bmsUi.chartPanel, &lv_font_montserrat_8,
-                                      C_DIM, 82, 83, 48, LV_TEXT_ALIGN_RIGHT);
-  lv_label_set_text(chartBottom, "-1500W");
 
-  legacyDivider(bmsUi.screen, 8, UiLayout::POWER_DIVIDER_Y, 225, 1);
-  lv_obj_t* voltageTitle = createLabel(bmsUi.screen, &lv_font_jkbms_12, C_DIM,
-                                       20, UiLayout::METRIC_LABEL_Y, 80,
-                                       LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(voltageTitle, "总电压");
-  lv_obj_t* currentTitle = createLabel(bmsUi.screen, &lv_font_jkbms_12, C_DIM,
-                                       140, UiLayout::METRIC_LABEL_Y, 80,
-                                       LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(currentTitle, "总电流");
-  bmsUi.totalVoltage = createLabel(bmsUi.screen, &lv_font_montserrat_24, C_WHITE,
-                                   8, UiLayout::METRIC_VALUE_Y, 84,
-                                   LV_TEXT_ALIGN_RIGHT);
-  bmsUi.totalVoltageUnit = createLabel(bmsUi.screen, &lv_font_montserrat_10,
-                                       C_DIM, 97, 159, 12);
-  lv_label_set_text(bmsUi.totalVoltageUnit, "V");
-  bmsUi.current = createLabel(bmsUi.screen, &lv_font_montserrat_24, C_GREEN,
-                              126, UiLayout::METRIC_VALUE_Y, 76,
-                              LV_TEXT_ALIGN_RIGHT);
-  bmsUi.currentUnit = createLabel(bmsUi.screen, &lv_font_montserrat_10,
-                                  C_DIM, 207, 159, 12);
-  lv_label_set_text(bmsUi.currentUnit, "A");
-  legacyDivider(bmsUi.screen, UiLayout::METRIC_MIDDLE_X,
-                UiLayout::METRIC_MIDDLE_Y, 1, UiLayout::METRIC_MIDDLE_H);
-  legacyDivider(bmsUi.screen, 8, UiLayout::METRIC_DIVIDER_Y, 225, 1);
 
-  lv_obj_t* socTitle = createLabel(bmsUi.screen, &lv_font_jkbms_12, C_DIM,
-                                   UiLayout::SOC_LABEL_X, UiLayout::SOC_LABEL_Y,
-                                   34);
-  lv_label_set_text(socTitle, "容量");
-  bmsUi.socPixels = allocCanvasPixels(BMS_SOC_W, BMS_SOC_H, "BMS SOC");
-  if (bmsUi.socPixels) {
-    bmsUi.socBar = lv_canvas_create(bmsUi.screen);
-    lv_canvas_set_buffer(bmsUi.socBar, bmsUi.socPixels, BMS_SOC_W, BMS_SOC_H,
-                         LV_COLOR_FORMAT_RGB565);
-    lv_obj_set_pos(bmsUi.socBar, UiLayout::SOC_BAR_X, UiLayout::SOC_BAR_Y);
-    lv_obj_set_style_radius(bmsUi.socBar, 4, 0);
-    lv_obj_set_style_clip_corner(bmsUi.socBar, true, 0);
-  }
-  bmsUi.soc = createLabel(bmsUi.screen, &lv_font_montserrat_20, C_GREEN,
-                          184, UiLayout::SOC_VALUE_Y, 35, LV_TEXT_ALIGN_RIGHT);
-  bmsUi.socUnit = createLabel(bmsUi.screen, &lv_font_montserrat_10, C_DIM,
-                              222, 194, 10);
-  lv_label_set_text(bmsUi.socUnit, "%");
-  legacyDivider(bmsUi.screen, 8, UiLayout::SOC_DIVIDER_Y, 225, 1);
-
-  static const char* tempTitles[3] = {"电池1", "电池2", "MOS"};
-  static const lv_color_t tempColors[3] = {C_RED, C_ORANGE, C_YELLOW};
-  for (uint8_t i = 0; i < 3; ++i) {
-    lv_obj_t* title = createLabel(bmsUi.screen, &lv_font_jkbms_12, C_DIM,
-                                  UiLayout::TEMP_CENTER_X[i] - 35,
-                                  UiLayout::TEMP_LABEL_Y, 70,
-                                  LV_TEXT_ALIGN_CENTER);
-    lv_label_set_text(title, tempTitles[i]);
-    bmsUi.temp[i] = createLabel(bmsUi.screen, &lv_font_dashboard_metric_20,
-                                tempColors[i], UiLayout::TEMP_CENTER_X[i] - 35,
-                                UiLayout::TEMP_VALUE_Y, 70,
-                                LV_TEXT_ALIGN_CENTER);
-  }
-  legacyDivider(bmsUi.screen, 8, UiLayout::TEMP_DIVIDER_Y, 225, 1);
-
-  for (uint8_t i = 0; i < 3; ++i) {
-    bmsUi.bottomTitle[i] = createLabel(
-        bmsUi.screen, &lv_font_dashboard_label_12, C_DIM,
-        UiLayout::BOTTOM_CENTER_X[i] - 35, UiLayout::BOTTOM_LABEL_Y, 70,
-        LV_TEXT_ALIGN_CENTER);
-    bmsUi.bottomValue[i] = createLabel(
-        bmsUi.screen, &lv_font_dashboard_label_12,
-        i == 0 ? C_YELLOW : (i == 1 ? C_GREEN : C_RED),
-        UiLayout::BOTTOM_CENTER_X[i] - 38, UiLayout::BOTTOM_VALUE_Y, 76,
-        LV_TEXT_ALIGN_CENTER);
-  }
-  addLegacyPageDots(bmsUi.screen, 1);
-  drawBmsChart(false);
-  updateBmsSocBar(false, 0);
-}
-
-bool hasRemainingCapacity(const UiBmsData& data) {
-  return data.remainingCapacity > 0 && data.remainingCapacity <= 2000000UL &&
-         data.soc <= 100;
-}
-
-void formatRemainingCapacity(const UiBmsData& data, char* output, size_t size) {
-  if (!hasRemainingCapacity(data)) {
-    snprintf(output, size, "--.-");
-    return;
-  }
-  const float ampHours = data.remainingCapacity / 1000.0f;
-  snprintf(output, size, ampHours >= 100.0f ? "%.0f" : "%.1f", ampHours);
-}
-
-bool formatChargeEta(const UiBmsData& data, char* output, size_t size) {
-  if (data.current <= 0.05f || data.soc == 0 || data.soc >= 100 ||
-      !hasRemainingCapacity(data)) {
-    snprintf(output, size, "--:--");
-    return false;
-  }
-  const float remainingAh = data.remainingCapacity / 1000.0f;
-  const float fullAh = remainingAh * 100.0f / data.soc;
-  const float hours = (fullAh - remainingAh) / data.current;
-  if (!(hours > 0.0f) || hours > 1000.0f) {
-    snprintf(output, size, "--:--");
-    return false;
-  }
-  uint32_t minutes = static_cast<uint32_t>(hours * 60.0f + 0.5f);
-  minutes = std::max<uint32_t>(1, minutes);
-  if (minutes > 5999) snprintf(output, size, ">99h");
-  else snprintf(output, size, "%02lu:%02lu",
-                static_cast<unsigned long>(minutes / 60),
-                static_cast<unsigned long>(minutes % 60));
-  return true;
-}
-
-void drawCellBattery(const UiBmsData* data) {
-  if (!cellsUi.batteryPixels) return;
-  fillCanvas(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-             rgb565(0, 16, 0));
-  const uint8_t soc = data ? data->soc : 0;
-  const int fillWidth = data
-      ? constrain(static_cast<int>(lroundf(soc * CELL_BATTERY_W / 100.0f)),
-                  0, CELL_BATTERY_W)
-      : 0;
-  for (int x = 0; x < fillWidth; ++x) {
-    const uint16_t color = socGradient565(x / float(CELL_BATTERY_W - 1));
-    for (int y = 0; y < CELL_BATTERY_H; ++y) {
-      setPixel(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-               x, y, color);
-    }
-  }
-  if (data) {
-    const uint16_t mark = fillWidth >= CELL_BATTERY_W / 2
-        ? rgb565(0, 0, 0) : rgb565(255, 255, 255);
-    constexpr int centerX = CELL_BATTERY_W / 2;
-    constexpr int centerY = CELL_BATTERY_H / 2;
-    if (data->current > 0.05f) {
-      drawLine(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-               centerX + 2, 2, centerX - 3, centerY, mark, 2);
-      drawLine(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-               centerX - 3, centerY, centerX + 2, centerY, mark, 2);
-      drawLine(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-               centerX + 2, centerY, centerX - 2, 14, mark, 2);
-    } else if (data->current < -0.05f) {
-      drawLine(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-               centerX, 3, centerX, 12, mark, 2);
-      drawLine(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-               centerX - 4, 9, centerX, 13, mark, 2);
-      drawLine(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-               centerX + 4, 9, centerX, 13, mark, 2);
-    } else {
-      for (int y = 4; y <= 12; ++y) {
-        for (int x : {centerX - 4, centerX - 3, centerX + 3, centerX + 4}) {
-          setPixel(cellsUi.batteryPixels, CELL_BATTERY_W, CELL_BATTERY_H,
-                   x, y, mark);
-        }
-      }
-    }
-  }
-  const lv_color_t stateColor = data ? C_GREEN : C_FAINT;
-  lv_obj_set_style_border_color(cellsUi.batteryOutline, stateColor, 0);
-  lv_obj_set_style_bg_color(cellsUi.batteryTerminal, stateColor, 0);
-  lv_obj_invalidate(cellsUi.batteryCanvas);
-}
-
-void createCells() {
-  if (cellsUi.screen) return;
-  cellsUi.screen = createScreen();
-  cellsUi.count = createPageHeader(cellsUi.screen, "电芯电压",
-                                      &lv_font_jkbms_12, C_GREEN, "-S");
-  lv_obj_add_flag(cellsUi.count, LV_OBJ_FLAG_HIDDEN);
-  for (uint8_t i = 0; i < 24; ++i) {
-    cellsUi.card[i] = createPanel(cellsUi.screen, 8, 24, 54, 46,
-                                  CellPageLayout::CELL_RADIUS);
-    lv_obj_set_style_bg_color(cellsUi.card[i], C_BG, 0);
-    lv_obj_set_style_border_color(cellsUi.card[i], C_FAINT, 0);
-    cellsUi.number[i] = createLabel(cellsUi.card[i], &lv_font_montserrat_8,
-                                    C_DIM, 4, 6, 28);
-    setLabelPrintf(cellsUi.number[i], "#%02u", i + 1);
-    cellsUi.cell[i] = createLabel(cellsUi.card[i], &lv_font_montserrat_12,
-                                  C_WHITE, 2, 20, 50, LV_TEXT_ALIGN_CENTER);
-    lv_obj_add_flag(cellsUi.card[i], LV_OBJ_FLAG_HIDDEN);
-  }
-
-  legacyDivider(cellsUi.screen, 8, CellPageLayout::SUMMARY_TOP, 225, 1);
-  legacyDivider(cellsUi.screen, CellPageLayout::SUMMARY_DIVIDER_X1,
-                CellPageLayout::SUMMARY_TOP + 7, 1,
-                CellPageLayout::SUMMARY_BOTTOM - CellPageLayout::SUMMARY_TOP - 14);
-  legacyDivider(cellsUi.screen, CellPageLayout::SUMMARY_DIVIDER_X2,
-                CellPageLayout::SUMMARY_TOP + 7, 1,
-                CellPageLayout::SUMMARY_BOTTOM - CellPageLayout::SUMMARY_TOP - 14);
-
-  cellsUi.battery = lv_obj_create(cellsUi.screen);
-  lv_obj_remove_style_all(cellsUi.battery);
-  lv_obj_set_pos(cellsUi.battery, CellPageLayout::BATTERY_X,
-                  CellPageLayout::BATTERY_Y);
-  lv_obj_set_size(cellsUi.battery, 45, CellPageLayout::BATTERY_H);
-  cellsUi.batteryOutline = createPanel(cellsUi.battery, 0, 0,
-                                       CellPageLayout::BATTERY_W,
-                                       CellPageLayout::BATTERY_H, 4);
-  lv_obj_set_style_bg_color(cellsUi.batteryOutline, C_BG, 0);
-  lv_obj_set_style_border_color(cellsUi.batteryOutline, C_FAINT, 0);
-  cellsUi.batteryPixels = allocCanvasPixels(CELL_BATTERY_W, CELL_BATTERY_H,
-                                             "cell battery");
-  if (cellsUi.batteryPixels) {
-    cellsUi.batteryCanvas = lv_canvas_create(cellsUi.batteryOutline);
-    lv_canvas_set_buffer(cellsUi.batteryCanvas, cellsUi.batteryPixels,
-                         CELL_BATTERY_W, CELL_BATTERY_H,
-                         LV_COLOR_FORMAT_RGB565);
-    lv_obj_set_pos(cellsUi.batteryCanvas, 3, 3);
-  }
-  cellsUi.batteryTerminal = iconPart(
-      cellsUi.battery, CellPageLayout::BATTERY_W,
-      (CellPageLayout::BATTERY_H - CellPageLayout::BATTERY_TERMINAL_H) / 2,
-      CellPageLayout::BATTERY_TERMINAL_W,
-      CellPageLayout::BATTERY_TERMINAL_H, C_FAINT, 2);
-  cellsUi.state = createLabel(cellsUi.screen, &lv_font_jkbms_12, C_GREEN,
-                              4, CellPageLayout::BATTERY_STATE_Y, 56,
-                              LV_TEXT_ALIGN_CENTER);
-
-  lv_obj_t* capacityTitle = createLabel(
-      cellsUi.screen, &lv_font_jkbms_12, C_DIM,
-      CellPageLayout::CAPACITY_CENTER_X - 42,
-      CellPageLayout::SUMMARY_LABEL_Y, 84, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(capacityTitle, "剩余容量");
-  cellsUi.soc = createLabel(cellsUi.screen, &lv_font_dashboard_metric_20,
-                            C_GREEN, CellPageLayout::CAPACITY_CENTER_X - 42,
-                            CellPageLayout::SUMMARY_VALUE_Y, 84,
-                            LV_TEXT_ALIGN_CENTER);
-  cellsUi.capacity = createLabel(
-      cellsUi.screen, &lv_font_dashboard_label_12, C_WHITE,
-      CellPageLayout::CAPACITY_CENTER_X - 42,
-      CellPageLayout::SUMMARY_DETAIL_Y, 84, LV_TEXT_ALIGN_CENTER);
-
-  lv_obj_t* etaTitle = createLabel(
-      cellsUi.screen, &lv_font_jkbms_12, C_DIM,
-      CellPageLayout::STATUS_CENTER_X - 38,
-      CellPageLayout::SUMMARY_LABEL_Y, 76, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text(etaTitle, "充满时间");
-  cellsUi.eta = createLabel(cellsUi.screen, &lv_font_montserrat_20, C_GREEN,
-                            CellPageLayout::STATUS_CENTER_X - 39,
-                            CellPageLayout::SUMMARY_VALUE_Y, 78,
-                            LV_TEXT_ALIGN_CENTER);
-  cellsUi.chargeCurrent = createLabel(
-      cellsUi.screen, &lv_font_dashboard_label_12, C_WHITE,
-      CellPageLayout::STATUS_CENTER_X - 38,
-      CellPageLayout::SUMMARY_DETAIL_Y, 76, LV_TEXT_ALIGN_CENTER);
-  addLegacyPageDots(cellsUi.screen, 2);
-  drawCellBattery(nullptr);
-}
 
 void createGps() {
   if (gpsUi.screen) return;
@@ -1733,6 +1117,10 @@ void createSettings() {
   lv_label_set_long_mode(settingsUi.ap, LV_LABEL_LONG_DOT);
 }
 
+
+// Page implementations split into separate files (single TU, inside this anonymous namespace).
+#include "ui_clock.cpp"
+#include "ui_bms.cpp"
 }  // namespace
 
 void lvglUiInit() {
@@ -1740,95 +1128,22 @@ void lvglUiInit() {
   ready = display_lvgl_handle() != nullptr;
 }
 
-void lvglUiShowClock(const ClockView& view) {
-  if (!ready) return;
-  if (view.weatherRainVisible) {
-    showRainPage(view);
-    return;
-  }
-  createHome();
-  loadPage(home.screen, Page::HOME);
-  lv_obj_set_style_text_color(home.statusWifi,
-                              view.wifiConnected ? C_WHITE : C_FAINT, 0);
-  lv_obj_set_style_text_color(home.statusGps,
-                              view.gpsActive ? C_WHITE : C_FAINT, 0);
-  lv_obj_set_style_text_color(home.statusBle, C_FAINT, 0);
-  lv_label_set_text(home.time, view.timeText);
-  const char* district = view.weatherDistrict && *view.weatherDistrict
-      ? view.weatherDistrict : "集美区";
-  // Reverse geocoding can return uncommon place-name glyphs. Never render a
-  // missing-glyph square: retain the cached/default district until supported.
-  lv_label_set_text(home.location,
-                    uiFontSupports(district) ? district : "集美区");
-  if (view.weatherOnline) {
-    lv_label_set_text_fmt(home.temperature, "%ld°", lroundf(view.weatherTemperatureC));
-    lv_label_set_text_fmt(home.humidity, "%u%%", view.weatherHumidity);
-  } else {
-    lv_label_set_text(home.temperature, "-°");
-    lv_label_set_text(home.humidity, "-%");
-  }
-  const uint8_t iconCode = view.weatherOnline ? view.weatherCode : 3;
-  loadWeatherMedia(iconCode);
-  if (home.iconCode != iconCode) {
-    home.iconCode = iconCode;
-    rebuildWeatherIcon(home.weatherIcon, iconCode);
-  }
-  lv_obj_set_style_opa_layered(home.weatherIcon,
-                               view.weatherOnline ? LV_OPA_COVER : LV_OPA_30, 0);
-  lv_obj_set_style_opa_layered(home.humidityIcon,
-                               view.weatherOnline ? LV_OPA_COVER : LV_OPA_30, 0);
-  updateHomeWeatherMetrics(view);
-  if (home.launcherVisible != view.launcherVisible) {
-    home.launcherVisible = view.launcherVisible;
-    animateY(home.launcher, view.launcherVisible ? 148 : 330);
-  }
-  const uint8_t count = std::min<uint8_t>(view.enabledAppCount,
-                                          APP_MAX_LAUNCHER_APPS);
-  for (uint8_t slot = 0; slot < 3; ++slot) {
-    const bool selected = slot == 1;
-    const uint8_t index = launcherWrap(view.selectedAppIndex,
-                                       static_cast<int>(slot) - 1, count);
-    const char* name = count ? view.launcherAppNames[index] : "";
-    const uint8_t appId = count ? view.launcherAppIds[index] : 0;
-    const lv_color_t color = selected ? C_GREEN : C_DIM;
-    lv_label_set_text(home.launcherName[slot], name ? name : "");
-    // The micro font intentionally has a compact ASCII-only glyph set.  Keep
-    // launcher guidance ASCII so missing CJK glyphs never render as squares.
-    lv_label_set_text(home.launcherHint[slot], selected ? "PRESS NEXT / HOLD OPEN" :
-                                                  slot == 0 ? "PREVIOUS" : "NEXT");
-    lv_obj_set_style_text_color(home.launcherName[slot], selected ? C_WHITE : C_DIM, 0);
-    lv_obj_set_style_text_color(home.launcherHint[slot], selected ? C_GREEN : C_FAINT, 0);
-    lv_obj_set_style_bg_color(home.launcherRow[slot], selected ? C_CARD : C_CARD_ALT, 0);
-    lv_obj_set_style_bg_opa(home.launcherRow[slot], selected ? LV_OPA_COVER : LV_OPA_30, 0);
-    lv_obj_set_style_opa(home.launcherRow[slot], selected ? LV_OPA_COVER : LV_OPA_60, 0);
-    const uint16_t colorValue = lv_color_to_u16(color);
-    if (home.launcherIconAppId[slot] != appId ||
-        home.launcherIconColor[slot] != colorValue) {
-      rebuildLauncherIcon(home.launcherIcon[slot], appId, color);
-      home.launcherIconAppId[slot] = appId;
-      home.launcherIconColor[slot] = colorValue;
-    }
-  }
-  if (view.launcherVisible && home.launcherSelected != view.selectedAppIndex) {
-    home.launcherSelected = view.selectedAppIndex;
-    lv_obj_fade_in(home.launcherRow[1], 140, 0);
-  }
-}
 
 void lvglUiShowInstrument(const UiBmsData* data, const UiGpsState& gps,
                           uint32_t bmsRevision) {
   if (!ready) return;
   createInstrument();
-  loadPage(instrument.screen, Page::INSTRUMENT);
+  loadPage(instrument.screen, Page::INSTRUMENT, 0, 4, "仪表盘");
   lv_obj_set_style_text_color(instrument.statusWifi,
                               wifiStaConnected() ? C_WHITE : C_FAINT, 0);
   lv_obj_set_style_text_color(instrument.statusGps,
                               gps.valid ? C_WHITE : C_FAINT, 0);
   lv_obj_set_style_text_color(instrument.statusBle, data ? C_WHITE : C_FAINT, 0);
+  updateStatusBarIcons(wifiStaConnected(), gps.valid, data != nullptr);
   if (gps.speedValid) {
     setLabelPrintf(instrument.speed, "%.0f", gps.speedKmh);
   } else {
-    lv_label_set_text(instrument.speed, "00");
+    lv_label_set_text(instrument.speed, "--");
   }
   if (data) {
     setLabelPrintf(instrument.voltage, "%.0f", data->totalVoltage);
@@ -1868,163 +1183,7 @@ void lvglUiShowInstrument(const UiBmsData* data, const UiGpsState& gps,
   }
 }
 
-void lvglUiShowBmsDetail(const UiBmsData* data, uint32_t bmsRevision) {
-  if (!ready) return;
-  createBms();
-  loadPage(bmsUi.screen, Page::BMS);
-  const bool valid = data && data->valid;
-  lv_obj_set_style_text_color(bmsUi.statusWifi,
-                              wifiStaConnected() ? C_WHITE : C_FAINT, 0);
-  lv_obj_set_style_text_color(bmsUi.statusGps,
-                              gpsGetState().valid ? C_WHITE : C_FAINT, 0);
-  lv_obj_set_style_text_color(bmsUi.statusBle, valid ? C_WHITE : C_FAINT, 0);
-  if (!valid) {
-    lv_label_set_text(bmsUi.state, "--");
-    lv_obj_set_style_text_color(bmsUi.state, C_DIM, 0);
-    lv_obj_set_style_border_color(bmsUi.statePanel, C_FAINT, 0);
-    lv_label_set_text(bmsUi.power, "0000");
-    lv_label_set_text(bmsUi.totalVoltage, "-");
-    lv_label_set_text(bmsUi.current, "-");
-    lv_label_set_text(bmsUi.soc, "-");
-    for (lv_obj_t* field : bmsUi.temp) lv_label_set_text(field, "-");
-    static const char* titles[3] = {"dV", "L#-", "H#-"};
-    for (uint8_t i = 0; i < 3; ++i) {
-      lv_label_set_text(bmsUi.bottomTitle[i], titles[i]);
-      lv_label_set_text(bmsUi.bottomValue[i], "-");
-    }
-    lv_obj_set_style_text_color(bmsUi.power, C_DIM, 0);
-    lv_obj_set_style_text_color(bmsUi.totalVoltage, C_DIM, 0);
-    lv_obj_set_style_text_color(bmsUi.current, C_DIM, 0);
-    lv_obj_set_style_text_color(bmsUi.soc, C_DIM, 0);
-    updateBmsSocBar(false, 0);
-    drawBmsChart(false);
-    return;
-  }
 
-  const char* state = data->current < -0.05f ? "放电" :
-                      data->current > 0.05f ? "充电" : "静置";
-  lv_label_set_text(bmsUi.state, state);
-  lv_obj_set_style_text_color(bmsUi.state, C_GREEN, 0);
-  lv_obj_set_style_border_color(bmsUi.statePanel, C_GREEN, 0);
-  setLabelPrintf(bmsUi.power, "%.0f", fabsf(data->power));
-  setLabelPrintf(bmsUi.totalVoltage,
-                 data->totalVoltage >= 100.0f ? "%.1f" : "%.2f",
-                 data->totalVoltage);
-  setLabelPrintf(bmsUi.current,
-                 fabsf(data->current) >= 100.0f ? "%+.0f" : "%+.1f",
-                 data->current);
-  setLabelPrintf(bmsUi.soc, "%u", data->soc);
-  lv_obj_set_style_text_color(bmsUi.power, C_WHITE, 0);
-  lv_obj_set_style_text_color(bmsUi.totalVoltage, C_WHITE, 0);
-  lv_obj_set_style_text_color(bmsUi.current,
-                              data->current < 0.0f ? C_ORANGE : C_GREEN, 0);
-  lv_obj_set_style_text_color(bmsUi.soc,
-                              socGradientLv(data->soc / 100.0f), 0);
-  for (uint8_t i = 0; i < 3; ++i) {
-    setLabelPrintf(bmsUi.temp[i], "%.1f°", data->temp[i]);
-  }
-  setLabelPrintf(bmsUi.bottomTitle[0], "dV");
-  setLabelPrintf(bmsUi.bottomTitle[1], "L#%u", data->minCellIdx + 1);
-  setLabelPrintf(bmsUi.bottomTitle[2], "H#%u", data->maxCellIdx + 1);
-  setLabelPrintf(bmsUi.bottomValue[0], "%03d mV",
-                 constrain(static_cast<int>(lroundf(data->cellDiff)), 0, 999));
-  setLabelPrintf(bmsUi.bottomValue[1], "%.3f V", data->minCell);
-  setLabelPrintf(bmsUi.bottomValue[2], "%.3f V", data->maxCell);
-  updateBmsSocBar(true, data->soc);
-  if (bmsUi.lastSampleRevision != bmsRevision) {
-    bmsUi.lastSampleRevision = bmsRevision;
-    pushBmsPower(data->power);
-    drawBmsChart(true);
-  }
-}
-
-void lvglUiShowCells(const UiBmsData* data) {
-  if (!ready) return;
-  createCells();
-  loadPage(cellsUi.screen, Page::CELLS);
-  const bool valid = data && data->valid;
-  const uint8_t visibleCells = valid
-      ? std::min<uint16_t>(data->cellCount, 24) : 0;
-  const bool layoutChanged = cellsUi.layoutCellCount != visibleCells;
-  if (valid) setLabelPrintf(cellsUi.count, "%uS", data->cellCount);
-  else lv_label_set_text(cellsUi.count, "-S");
-  lv_obj_set_style_text_color(cellsUi.count, valid ? C_WHITE : C_DIM, 0);
-  const int columns = CellPageLayout::GRID_COLS;
-  const int rows = std::max(1, (visibleCells + columns - 1) / columns);
-  const int gridWidth = CellPageLayout::GRID_RIGHT -
-                        CellPageLayout::GRID_LEFT + 1;
-  const int gridHeight = CellPageLayout::GRID_BOTTOM -
-                         CellPageLayout::GRID_TOP + 1;
-  const int cellWidth = (gridWidth - (columns - 1) *
-                         CellPageLayout::GRID_GAP_X) / columns;
-  const int availableHeight = (gridHeight - (rows - 1) *
-                               CellPageLayout::GRID_GAP_Y) / rows;
-  const int cellHeight = std::min(46, availableHeight);
-  for (uint8_t i = 0; i < 24; ++i) {
-    if (i < visibleCells) {
-      const int column = i % columns;
-      const int row = i / columns;
-      const int x = CellPageLayout::GRID_LEFT +
-                    column * (cellWidth + CellPageLayout::GRID_GAP_X);
-      const int y = CellPageLayout::GRID_TOP +
-                    row * (cellHeight + CellPageLayout::GRID_GAP_Y);
-      if (layoutChanged) {
-        lv_obj_set_pos(cellsUi.card[i], x, y);
-        lv_obj_set_size(cellsUi.card[i], cellWidth, cellHeight);
-      }
-      lv_obj_clear_flag(cellsUi.card[i], LV_OBJ_FLAG_HIDDEN);
-      const int groupTop = std::max(1, (cellHeight - 28) / 2);
-      if (layoutChanged) {
-        lv_obj_set_pos(cellsUi.number[i], 4, groupTop);
-        lv_obj_set_pos(cellsUi.cell[i], 2, groupTop + 10);
-        lv_obj_set_width(cellsUi.cell[i], cellWidth - 4);
-      }
-      setLabelPrintf(cellsUi.cell[i], "%.3f", data->cellVoltage[i]);
-      const lv_color_t color = i == data->maxCellIdx ? C_RED :
-                               i == data->minCellIdx ? C_GREEN : C_WHITE;
-      lv_obj_set_style_text_color(cellsUi.cell[i], color, 0);
-      lv_obj_set_style_border_color(cellsUi.card[i],
-                                    i == data->maxCellIdx ? C_RED :
-                                    i == data->minCellIdx ? C_GREEN : C_FAINT,
-                                    0);
-    } else {
-      lv_obj_add_flag(cellsUi.card[i], LV_OBJ_FLAG_HIDDEN);
-    }
-  }
-  cellsUi.layoutCellCount = visibleCells;
-  drawCellBattery(valid ? data : nullptr);
-  if (!valid) {
-    lv_label_set_text(cellsUi.state, "-");
-    lv_label_set_text(cellsUi.soc, "--%");
-    lv_label_set_text(cellsUi.capacity, "--.- Ah");
-    lv_label_set_text(cellsUi.eta, "--:--");
-    lv_label_set_text(cellsUi.chargeCurrent, "--.- A");
-    lv_obj_set_style_text_color(cellsUi.state, C_DIM, 0);
-    lv_obj_set_style_text_color(cellsUi.soc, C_DIM, 0);
-    lv_obj_set_style_text_color(cellsUi.eta, C_DIM, 0);
-    return;
-  }
-
-  const char* state = data->current > 0.05f ? "充电" :
-                      data->current < -0.05f ? "放电" : "静置";
-  lv_label_set_text(cellsUi.state, state);
-  setLabelPrintf(cellsUi.soc, "%u%%", data->soc);
-  char capacity[16];
-  formatRemainingCapacity(*data, capacity, sizeof(capacity));
-  setLabelPrintf(cellsUi.capacity, "%s Ah", capacity);
-  char eta[16];
-  const bool etaValid = formatChargeEta(*data, eta, sizeof(eta));
-  lv_label_set_text(cellsUi.eta, eta);
-  setLabelPrintf(cellsUi.chargeCurrent, "%.1f A",
-                 data->current > 0.05f ? data->current : 0.0f);
-  lv_obj_set_style_text_color(cellsUi.state, C_GREEN, 0);
-  lv_obj_set_style_text_color(cellsUi.soc,
-                              socGradientLv(data->soc / 100.0f), 0);
-  lv_obj_set_style_text_color(cellsUi.capacity,
-                              hasRemainingCapacity(*data) ? C_WHITE : C_DIM, 0);
-  lv_obj_set_style_text_color(cellsUi.eta, etaValid ? C_GREEN : C_DIM, 0);
-  lv_obj_set_style_text_color(cellsUi.chargeCurrent, C_WHITE, 0);
-}
 
 void lvglUiShowUnavailable(const char* title, uint8_t page) {
   (void)title;
@@ -2036,7 +1195,8 @@ void lvglUiShowUnavailable(const char* title, uint8_t page) {
 void lvglUiShowGps(const UiGpsState& gps) {
   if (!ready) return;
   createGps();
-  loadPage(gpsUi.screen, Page::GPS);
+  loadPage(gpsUi.screen, Page::GPS, 3, 4, "定位信息");
+  updateStatusBarIcons(wifiStaConnected(), gps.valid, false);
   lv_label_set_text(gpsUi.state, gps.valid ? "FIX" : "NO FIX");
   lv_obj_set_style_text_color(gpsUi.state, gps.valid ? C_GREEN : C_DIM, 0);
   if (gps.speedValid) setLabelPrintf(gpsUi.speed, "%.0f", gps.speedKmh);
@@ -2065,7 +1225,8 @@ void lvglUiShowSettings(const SettingsMenuItem* items, uint8_t itemCount,
                         const char* apInfo) {
   if (!ready) return;
   createSettings();
-  loadPage(settingsUi.screen, Page::SETTINGS);
+  loadPage(settingsUi.screen, Page::SETTINGS, 0, 1, "设置");
+  updateStatusBarIcons(wifiStaConnected(), gpsGetState().valid, false);
   const uint8_t visible = std::min<uint8_t>(itemCount, 6);
   uint8_t first = selected > 2 ? selected - 2 : 0;
   if (first + visible > itemCount) first = itemCount > visible ? itemCount - visible : 0;
@@ -2371,7 +1532,6 @@ void createNasScreen() {
     lv_obj_set_style_radius(nasUi.diskBar[index], 2, LV_PART_MAIN);
     lv_obj_set_style_radius(nasUi.diskBar[index], 2, LV_PART_INDICATOR);
   }
-  addPageDots(nasUi.screen, 0, 3);
 }
 
 void pushNasNetwork(uint32_t down, uint32_t up) {
@@ -2455,6 +1615,7 @@ void drawNasChart() {
 void renderNasOverview(const NasState& nas, bool wifiConnected, uint32_t revision) {
   createNasScreen();
   const bool live = nas.connected && nas.valid;
+  updateStatusBarIcons(wifiConnected, false, false);
   const char* state = !nas.configured ? "SETUP" : live ? "LIVE" :
                       wifiConnected ? "CONNECTING" : "NO WIFI";
   const lv_color_t stateColor = live ? C_GREEN : C_DIM;
@@ -2502,7 +1663,7 @@ void renderNasOverview(const NasState& nas, bool wifiConnected, uint32_t revisio
     }
   }
   drawNasChart();
-  loadPage(nasUi.screen, Page::NAS);
+  loadPage(nasUi.screen, Page::NAS, 0, 3, "网络存储");
 }
 
 struct NasAuxHeader {
@@ -2556,12 +1717,12 @@ void createNasAuxHeader(lv_obj_t* screen, NasAuxHeader& header,
   lv_label_set_text(header.wifi, LV_SYMBOL_WIFI);
   lv_label_set_text(header.gps, LV_SYMBOL_GPS);
   lv_label_set_text(header.ble, LV_SYMBOL_BLUETOOTH);
-  addPageDots(screen, selected, 3);
 }
 
 void updateNasAuxHeader(NasAuxHeader& header, const NasState& nas,
                         bool wifiConnected) {
   const bool live = nas.connected && nas.valid;
+  updateStatusBarIcons(wifiConnected, false, false);
   lv_label_set_text(header.state, !nas.configured ? "SETUP" : live ? "LIVE" :
                     wifiConnected ? "CONNECTING" : "NO WIFI");
   lv_obj_set_style_text_color(header.state, live ? C_GREEN : C_DIM, 0);
@@ -2830,7 +1991,7 @@ void renderNasTrend(const NasState& nas, bool wifiConnected) {
     drawNasTrend(1, C_GREEN);
     drawNasTrend(2, C_ORANGE);
   }
-  loadPage(nasTrend.screen, Page::NAS);
+  loadPage(nasTrend.screen, Page::NAS, 1, 3, "系统趋势");
 }
 
 void renderNasStorage(const NasState& nas, bool wifiConnected) {
@@ -2862,7 +2023,7 @@ void renderNasStorage(const NasState& nas, bool wifiConnected) {
       lv_label_set_text(nasStorage.detail[index], "OFFLINE");
     }
   }
-  loadPage(nasStorage.screen, Page::NAS);
+  loadPage(nasStorage.screen, Page::NAS, 2, 3, "存储空间");
 }
 
 void renderNas(const NasState& nas, bool wifiConnected, uint32_t revision,
@@ -2980,7 +2141,7 @@ void app_ui_show_message(const char* title, const char* message) {
   lv_obj_set_style_text_align(messageBody, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_text(messageTitle, title ? title : "");
   lv_label_set_text(messageBody, message ? message : "");
-  loadPage(messageScreen, Page::NONE);
+  loadPage(messageScreen, Page::NONE, 0, 0, "提示");
   lvgl_port_unlock();
   lvgl_port_task_wake(LVGL_PORT_EVENT_USER, nullptr);
 }
@@ -3027,3 +2188,6 @@ bool app_ui_set_button_hold(bool pressed, uint32_t held_ms, uint32_t long_press_
   if (changed) lvgl_port_task_wake(LVGL_PORT_EVENT_USER, nullptr);
   return true;
 }
+
+
+// Page implementations split into separate files (single TU).
