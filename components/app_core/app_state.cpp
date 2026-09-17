@@ -10,6 +10,8 @@ StaticSemaphore_t lock_storage;
 SemaphoreHandle_t lock = nullptr;
 portMUX_TYPE lock_init_guard = portMUX_INITIALIZER_UNLOCKED;
 AppSnapshot state;
+Settings committed_settings;
+bool settings_initialized;
 Settings pending_settings;
 bool settings_pending;
 bool pending_network_changed;
@@ -33,7 +35,7 @@ AppSnapshot app_snapshot_copy() {
 Settings app_settings_copy() {
     ensure_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
-    Settings copy = state.settings;
+    Settings copy = committed_settings;
     xSemaphoreGive(lock);
     return copy;
 }
@@ -41,7 +43,12 @@ Settings app_settings_copy() {
 void app_snapshot_update(const AppSnapshot& snapshot) {
     ensure_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
+    if (!settings_initialized) {
+        committed_settings = snapshot.settings;
+        settings_initialized = true;
+    }
     state = snapshot;
+    state.settings = committed_settings;
     xSemaphoreGive(lock);
 }
 
@@ -49,8 +56,11 @@ void app_settings_request_update(const Settings& settings, bool network_changed)
     ensure_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
     pending_settings = settings;
+    committed_settings = settings;
+    state.settings = settings;
+    settings_initialized = true;
     settings_pending = true;
-    pending_network_changed = network_changed;
+    pending_network_changed = pending_network_changed || network_changed;
     xSemaphoreGive(lock);
 }
 

@@ -14,6 +14,7 @@
 #include "app_ui.h"
 #include "bms_ble.h"
 #include "bms_history.h"
+#include "bms_selection.h"
 #include "board_config.h"
 #include "board_power.h"
 #include "button.h"
@@ -72,11 +73,7 @@ uint32_t last_rendered_weather_revision;
 uint32_t last_rendered_nas_revision;
 uint32_t ui_status_revision;
 uint32_t last_rendered_status_revision;
-uint32_t last_bms_request_ms;
-uint32_t last_history_bms_revision;
 bool boot_location_acquired;
-bool bms_info_request_sent;
-bool bms_status_request_sent;
 bool wifi_was_connected;
 bool button_hold_active;
 bool screen_asleep;
@@ -87,6 +84,7 @@ uint32_t wifi_session_started_ms;
 uint32_t wifi_session_fetch_revision;
 uint32_t next_clock_wifi_refresh_ms;
 Settings pending_settings;
+uint32_t bms_notice_until_ms;
 
 AppPage clock_page();
 AppPage bms_page_id();
@@ -200,6 +198,8 @@ void publish_snapshot() {
 
 void render_current() {
     publish_snapshot();
+    if (app_shell.current() == AppId::BMS && bms_notice_until_ms &&
+        static_cast<int32_t>(now_ms() - bms_notice_until_ms) < 0) return;
     const bool rendered = current_module().render(snapshot);
     if (!rendered) return;
     last_render_ms = now_ms();
@@ -325,7 +325,9 @@ void update_wireless_lifecycle(uint32_t current_ms) {
 }
 
 void persist_runtime_state() {
-    snapshot.settings.location_valid = snapshot.gps.has_fix;
+    const Settings base = app_settings_copy();
+    snapshot.settings = base;
+    snapshot.settings.location_valid = base.location_valid || snapshot.gps.has_fix;
     if (snapshot.gps.has_fix) {
         snapshot.settings.latitude = snapshot.gps.latitude;
         snapshot.settings.longitude = snapshot.gps.longitude;
@@ -354,7 +356,7 @@ void persist_runtime_state() {
         snapshot.settings.weather_wind_direction_deg = snapshot.weather.wind_direction_deg;
         snapshot.settings.weather_cloud_cover = snapshot.weather.cloud_cover;
     }
-    app_storage_save(snapshot.settings);
+    app_storage_apply_patch(base, snapshot.settings);
 }
 
 AppPage clock_page() { return AppPage::CLOCK; }
@@ -375,11 +377,12 @@ esp_err_t start_noop() { return ESP_OK; }
 void stop_noop(AppStopReason) {}
 
 esp_err_t start_bms_module() {
+    bms_notice_until_ms = 0;
     stop_wifi_session();
     bms_page = 0;
-    bms_info_request_sent = false;
-    bms_status_request_sent = false;
-    last_history_bms_revision = bms_ble_data_revision();
+    const uint8_t selected = snapshot.settings.bms_selected;
+    bms_ble_set_target(snapshot.settings.bms_names[selected], snapshot.settings.bms_addresses[selected],
+                       bms_excluded_mac(snapshot.settings));
     bms_ble_start();
     const esp_err_t gps_result = gps_start();
     if (gps_result != ESP_OK) {
@@ -390,8 +393,6 @@ esp_err_t start_bms_module() {
 
 void stop_bms_module(AppStopReason) {
     bms_ble_stop();
-    bms_info_request_sent = false;
-    bms_status_request_sent = false;
     gps_stop();
 }
 
@@ -403,11 +404,7 @@ esp_err_t start_settings_module() {
 }
 
 void stop_settings_module(AppStopReason reason) {
-    if (reason != AppStopReason::SLEEP) return;
-    const esp_err_t result = app_storage_save(snapshot.settings);
-    if (result != ESP_OK) {
-        ESP_LOGW(TAG, "save settings before sleep: %s", esp_err_to_name(result));
-    }
+    // Individual setting changes are already persisted atomically.
 }
 
 esp_err_t start_gallery_module() {
@@ -503,9 +500,15 @@ void apply_network_settings() {
         ESP_LOGW(TAG, "apply STA runtime policy: %s", esp_err_to_name(sta_result));
     }
     sync_web_server();
+    ESP_LOGI(TAG, "network settings applied: main stack minimum=%u bytes; internal free=%u largest=%u",
+        static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 }
 
 void modify_selected_setting() {
+    const Settings base = app_settings_copy();
+    snapshot.settings = base;
     switch (setting_selected) {
         case SETTING_AUTO_SLEEP:
             snapshot.settings.sleep_sec = next_option(snapshot.settings.sleep_sec,
@@ -532,11 +535,9 @@ void modify_selected_setting() {
             break;
         case SETTING_WIFI_ENABLE:
             snapshot.settings.wifi_enabled = !snapshot.settings.wifi_enabled;
-            apply_network_settings();
             break;
         case SETTING_WIFI_AP:
             snapshot.settings.wifi_ap_enabled = !snapshot.settings.wifi_ap_enabled;
-            apply_network_settings();
             break;
         case SETTING_SLIDESHOW:
             snapshot.settings.slideshow_sec = next_option(snapshot.settings.slideshow_sec,
@@ -546,11 +547,15 @@ void modify_selected_setting() {
         case SETTING_COUNT:
             break;
     }
+    const bool network_changed = base.wifi_enabled != snapshot.settings.wifi_enabled ||
+                                 base.wifi_ap_enabled != snapshot.settings.wifi_ap_enabled;
+    if (app_storage_apply_patch(base, snapshot.settings, network_changed) != ESP_OK) {
+        snapshot.settings = base;
+        ESP_LOGW(TAG, "setting save failed");
+    }
 }
 
 void save_and_exit_settings() {
-    const esp_err_t result = app_storage_save(snapshot.settings);
-    if (result != ESP_OK) ESP_LOGW(TAG, "save settings: %s", esp_err_to_name(result));
     setting_editing = false;
     go_home();
 }
@@ -628,20 +633,61 @@ void button_clock_module(button_event_t event) {
         app_shell.show_or_select_next(now_ms());
         render_current();
     } else if (event == BUTTON_EVENT_LONG) {
-        enter_selected_app();
+        if (app_shell.launcher_visible()) enter_selected_app();
+        else if (!weather_rain_visible) {
+            // The rain view is a child page of the home clock/weather app:
+            // hold enters it; double-click below exits it, like other apps.
+            weather_rain_visible = true;
+            render_current();
+        }
     } else if (event == BUTTON_EVENT_DOUBLE) {
-        app_shell.hide_launcher();
-        weather_rain_visible = !weather_rain_visible;
+        if (weather_rain_visible) weather_rain_visible = false;
+        else app_shell.hide_launcher();
         render_current();
     }
 }
 
 void button_bms_module(button_event_t event) {
+    bms_notice_until_ms = 0;
     if (event == BUTTON_EVENT_SHORT) {
         bms_page = (bms_page + 1) % 4;
         render_current();
     } else if (event == BUTTON_EVENT_DOUBLE) {
         go_home();
+    } else if (event == BUTTON_EVENT_LONG) {
+        const Settings base = app_settings_copy();
+        uint8_t peer[6] = {};
+        const uint8_t current = base.bms_selected;
+        const bool peer_matches_settings = current == snapshot.settings.bms_selected &&
+            !std::strcmp(base.bms_names[current], snapshot.settings.bms_names[current]) &&
+            !std::strcmp(base.bms_addresses[current], snapshot.settings.bms_addresses[current]);
+        const bool have_peer = peer_matches_settings && bms_ble_connected() &&
+            bms_ble_has_device_info() && bms_ble_peer_address_copy(peer);
+        snapshot.settings = base;
+        const BmsSwitchResult result = prepare_bms_switch(snapshot.settings, have_peer ? peer : nullptr);
+        if (result != BmsSwitchResult::READY) {
+            bms_notice_until_ms = now_ms() + 2000;
+            ++ui_status_revision;
+            app_ui_show_message("BMS", result == BmsSwitchResult::SAME_DEVICE ?
+                "BMS 重复 请修改配置" : "等待当前 BMS 连接");
+            return;
+        }
+        const uint8_t selected = snapshot.settings.bms_selected;
+        if (app_storage_apply_patch(base, snapshot.settings) != ESP_OK) {
+            snapshot.settings = base;
+            bms_notice_until_ms = now_ms() + 2000;
+            ++ui_status_revision;
+            app_ui_show_message("BMS", "配置保存失败");
+            return;
+        }
+        bms_ble_set_target(snapshot.settings.bms_names[selected], snapshot.settings.bms_addresses[selected],
+                           bms_excluded_mac(snapshot.settings));
+        ESP_LOGI(TAG, "switch BMS %u -> %u (%s)", current + 1, selected + 1,
+                 snapshot.settings.bms_addresses[selected][0] ? "bound device" : "discover other device");
+        snapshot.bms = {};
+        snapshot.ble_connected = false;
+        ++ui_status_revision;
+        render_current();
     }
 }
 
@@ -681,26 +727,6 @@ void button_camera_module(button_event_t event) {
     if (event == BUTTON_EVENT_DOUBLE) go_home();
 }
 
-void update_bms_requests(uint32_t current_ms) {
-    if (!snapshot.ble_connected) {
-        bms_info_request_sent = false;
-        bms_status_request_sent = false;
-        return;
-    }
-    const bool has_info = bms_ble_has_device_info();
-    if ((!has_info && !bms_info_request_sent) || (has_info && !bms_status_request_sent)) {
-        if (bms_ble_request(has_info ? 0x96 : 0x97) == ESP_OK) {
-            if (has_info) bms_status_request_sent = true;
-            else bms_info_request_sent = true;
-        }
-        last_bms_request_ms = current_ms;
-    } else if (has_info && snapshot.bms.valid && current_ms - last_bms_request_ms >= 2000) {
-        if (bms_ble_request(0x96) == ESP_OK) last_bms_request_ms = current_ms;
-    } else if (has_info && bms_status_request_sent && !snapshot.bms.valid &&
-               current_ms - last_bms_request_ms >= 10000) {
-        bms_status_request_sent = false;
-    }
-}
 
 void render_or_publish(uint32_t current_ms, bool refresh_due) {
     if (refresh_due) render_current();
@@ -719,7 +745,6 @@ void update_clock_module(uint32_t current_ms) {
 }
 
 void update_bms_module(uint32_t current_ms) {
-    update_bms_requests(current_ms);
     const bool status_changed = last_rendered_status_revision != ui_status_revision;
     const bool bms_changed = last_rendered_bms_revision != snapshot.bms_revision;
     const bool gps_changed = last_rendered_gps_revision != snapshot.gps_revision;
@@ -761,6 +786,20 @@ void update_nas_module(uint32_t current_ms) {
 void update_camera_module(uint32_t current_ms) {
     if (current_ms - last_publish_ms >= 250) publish_snapshot();
 }
+
+// Keep the Settings copy off app_main's permanent frame: button callbacks and
+// NVS writes share its 8 KiB task stack. Do not inline this uncommon save path.
+[[gnu::noinline]] void persist_last_wifi_profile(uint8_t index) {
+    const Settings base = app_settings_copy();
+    if (index >= base.wifi_profile_count || index == base.wifi_last_success_index) return;
+    snapshot.settings = base;
+    snapshot.settings.wifi_last_success_index = index;
+    const esp_err_t result = app_storage_apply_patch(base, snapshot.settings);
+    if (result != ESP_OK) {
+        snapshot.settings = base;
+        ESP_LOGW(TAG, "save last Wi-Fi profile: %s", esp_err_to_name(result));
+    }
+}
 }
 
 extern "C" void app_main() {
@@ -779,6 +818,7 @@ extern "C" void app_main() {
 
     ESP_ERROR_CHECK(app_storage_init());
     ESP_ERROR_CHECK(app_storage_load(snapshot.settings));
+    app_snapshot_update(snapshot);
     ESP_ERROR_CHECK(display_init());
     ESP_ERROR_CHECK(display_set_rotation_180(snapshot.settings.display_rotation_180));
     ESP_ERROR_CHECK(app_ui_init());
@@ -787,11 +827,13 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(button_init());
     ESP_ERROR_CHECK(gps_init(snapshot.settings.gps_update_hz));
     ESP_ERROR_CHECK(bms_ble_init(snapshot.settings.bms_name));
-
     esp_err_t result = network_init(snapshot.settings);
     if (result != ESP_OK) ESP_LOGW(TAG, "network init: %s", esp_err_to_name(result));
     else apply_network_settings();
     ESP_ERROR_CHECK(bms_history_init(snapshot.settings));
+    bms_ble_set_sample_sink([](const BmsData& data, const uint8_t address[6], uint64_t timestamp_us) {
+        bms_history_record(data, address, timestamp_us);
+    });
     ESP_ERROR_CHECK(weather_init(snapshot.settings));
     ESP_ERROR_CHECK(nas_monitor_init(snapshot.settings));
 
@@ -820,6 +862,9 @@ extern "C" void app_main() {
         bool network_settings_changed = false;
         if (app_settings_take_pending(pending_settings, network_settings_changed)) {
             snapshot.settings = pending_settings;
+            const uint8_t selected = snapshot.settings.bms_selected;
+            bms_ble_set_target(snapshot.settings.bms_names[selected], snapshot.settings.bms_addresses[selected],
+                               bms_excluded_mac(snapshot.settings));
             nas_monitor_set_settings(snapshot.settings);
             camera_app_set_settings(snapshot.settings);
             if (!screen_asleep) display_set_brightness(snapshot.settings.brightness);
@@ -867,25 +912,14 @@ extern "C" void app_main() {
         if (snapshot.settings.wifi_profile_count > 0 &&
             last_success_profile < snapshot.settings.wifi_profile_count &&
             snapshot.settings.wifi_last_success_index != last_success_profile) {
-            snapshot.settings.wifi_last_success_index = last_success_profile;
-            const esp_err_t save_result = app_storage_save(snapshot.settings);
-            if (save_result != ESP_OK) {
-                ESP_LOGW(TAG, "save last Wi-Fi profile: %s",
-                         esp_err_to_name(save_result));
-            }
+            persist_last_wifi_profile(last_success_profile);
         }
         if (snapshot.wifi_connected && !wifi_was_connected) weather_request_refresh();
         wifi_was_connected = snapshot.wifi_connected;
         snapshot.ble_connected = next_ble_connected;
         const uint32_t bms_revision = bms_ble_data_revision();
         if (bms_revision != snapshot.bms_revision) {
-            bms_ble_data_copy(snapshot.bms);
-            snapshot.bms_revision = bms_revision;
-        }
-        if (app_shell.current() == AppId::BMS &&
-            snapshot.bms_revision != last_history_bms_revision) {
-            last_history_bms_revision = snapshot.bms_revision;
-            bms_history_record(snapshot.bms);
+            bms_ble_data_copy(snapshot.bms, &snapshot.bms_revision);
         }
 
         if (!boot_location_acquired && snapshot.gps.has_fix) {

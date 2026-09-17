@@ -128,6 +128,7 @@ uint32_t millis() {
 }
 
 bool runtimeWifiConnected = false;
+uint8_t runtimeBmsProfile;
 UiGpsState runtimeGps;
 
 bool wifiStaConnected() { return runtimeWifiConnected; }
@@ -201,7 +202,7 @@ struct StatusBarUi {
   lv_obj_t* gps = nullptr;
   lv_obj_t* ble = nullptr;
   uint8_t visibleTitle = 0;
-  const char* currentTitle = nullptr;
+  char currentTitle[64] = {};
 } statusBar;
 
 // These live on lv_layer_top(), rather than on an individual screen, so page
@@ -652,14 +653,14 @@ void updateStatusBar(const char* title) {
     lv_label_set_text(statusBar.gps, LV_SYMBOL_GPS);
     lv_label_set_text(statusBar.ble, LV_SYMBOL_BLUETOOTH);
   }
-  if (!statusBar.currentTitle || std::strcmp(statusBar.currentTitle, title) != 0) {
+  if (std::strcmp(statusBar.currentTitle, title) != 0) {
     const uint8_t next = statusBar.visibleTitle ^ 1;
     lv_label_set_text(statusBar.title[next], title);
     animateObjectOpacity(statusBar.title[statusBar.visibleTitle], LV_OPA_COVER,
                          LV_OPA_TRANSP);
     animateObjectOpacity(statusBar.title[next], LV_OPA_TRANSP, LV_OPA_COVER);
     statusBar.visibleTitle = next;
-    statusBar.currentTitle = title;
+    strlcpy(statusBar.currentTitle, title, sizeof(statusBar.currentTitle));
   }
   updateStatusBarIcons(wifiStaConnected(), gpsGetState().valid, false);
 }
@@ -667,7 +668,11 @@ void updateStatusBar(const char* title) {
 void loadPage(lv_obj_t* screen, Page page, uint8_t selected, uint8_t count,
               const char* title) {
   updatePageIndicator(selected, count);
-  updateStatusBar(title);
+  char profileTitle[64];
+  if (page == Page::INSTRUMENT || page == Page::BMS || page == Page::CELLS || page == Page::GPS) {
+    std::snprintf(profileTitle, sizeof(profileTitle), "%s BMS %u", title, runtimeBmsProfile + 1);
+    updateStatusBar(profileTitle);
+  } else updateStatusBar(title);
   // NAS has three physical screens under one AppPage. Do not suppress their
   // transition merely because the logical page category is unchanged.
   if (activePage == page && lv_screen_active() == screen) return;
@@ -1958,22 +1963,25 @@ void formatNasCompactBytes(char* text, size_t textSize, uint64_t bytes) {
 }
 
 void renderNasTrend(const NasState& nas, bool wifiConnected) {
+  const bool firstDraw = nasTrend.screen == nullptr;
   createNasTrendScreen();
   updateNasAuxHeader(nasTrend.header, nas, wifiConnected);
   const bool live = nas.connected && nas.valid;
+  bool redraw = firstDraw;
   if (!live) {
+    redraw = redraw || nasTrend.historyCount != 0;
     nasTrend.historyCount = 0;
     nasTrend.lastSampleMs = 0;
     for (uint8_t index = 0; index < 3; ++index) {
       lv_label_set_text(nasTrend.value[index], "--");
       lv_label_set_text(nasTrend.detail[index], "--");
-      drawNasTrend(index, index == 0 ? C_BLUE : index == 1 ? C_GREEN : C_ORANGE);
     }
   } else {
     const uint32_t now = millis();
     if (!nasTrend.lastSampleMs || now - nasTrend.lastSampleMs >= 3000) {
       pushNasTrend(nas);
       nasTrend.lastSampleMs = now;
+      redraw = true;
     }
     setLabelPrintf(nasTrend.value[0], "%.0f%%", nas.cpu_percent);
     setLabelPrintf(nasTrend.value[1], "%.0f%%", nas.memory_percent);
@@ -1987,6 +1995,8 @@ void renderNasTrend(const NasState& nas, bool wifiConnected) {
     else lv_label_set_text(nasTrend.detail[1], "--");
     if (nas.fan_rpm) setLabelPrintf(nasTrend.detail[2], "%u RPM", nas.fan_rpm);
     else lv_label_set_text(nasTrend.detail[2], "--");
+  }
+  if (redraw) {
     drawNasTrend(0, C_BLUE);
     drawNasTrend(1, C_GREEN);
     drawNasTrend(2, C_ORANGE);
@@ -2050,6 +2060,11 @@ esp_err_t app_ui_init() {
 bool app_ui_render(const AppSnapshot& snapshot) {
   if (!ready || !lvgl_port_lock(100)) return false;
   runtimeWifiConnected = snapshot.wifi_connected;
+  if (runtimeBmsProfile != snapshot.settings.bms_selected) {
+    instrument.historyCount = bmsUi.historyCount = 0;
+    instrument.lastSampleRevision = bmsUi.lastSampleRevision = 0;
+  }
+  runtimeBmsProfile = snapshot.settings.bms_selected;
   runtimeGps = toUiGps(snapshot);
   const UiBmsData bms = toUiBms(snapshot);
   const UiBmsData* bmsData = bms.valid && snapshot.ble_connected ? &bms : nullptr;

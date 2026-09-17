@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 
 #include "esp_crt_bundle.h"
 #include "esp_check.h"
@@ -16,8 +17,10 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_partition.h"
-#include "bms_ble.h"
+#include "esp_flash.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -28,21 +31,37 @@ namespace {
 constexpr const char* TAG = "bms_history";
 constexpr const char* kPartitionLabel = "bmslog";
 constexpr const char* kNvsNamespace = "bmslog";
-constexpr uint32_t kPartitionBytes = 512 * 1024;
+#if CONFIG_ESPTOOLPY_FLASHSIZE_16MB
+constexpr uint32_t kPartitionBytes = 6 * 1024 * 1024;
+constexpr const char* kUploadCursorKey = "uplSeq6";
+#else
+constexpr uint32_t kPartitionBytes = 2 * 1024 * 1024;
+constexpr const char* kUploadCursorKey = "uplSeq2";
+#endif
 constexpr uint32_t kSectorBytes = 4096;
-constexpr uint32_t kSectorMagic = 0x474F4748;  // GOGH
+constexpr uint32_t kSectorMagic = 0x474F4732;  // GOG2: microsecond records
+constexpr uint32_t kLegacySectorMagic = 0x474F4748;
+constexpr uint32_t kLegacyPartitionAddress = 0x390000;
+constexpr uint32_t kLegacyPartitionBytes = 512 * 1024;
 constexpr uint32_t kEarliestValidEpoch = 1704067200;  // 2024-01-01 UTC
-constexpr size_t kUploadBatchRecords = 64;
-constexpr size_t kUploadBodyBytes = 16 * 1024;
+// A completed line-protocol record is normally 120–160 bytes.  Sending 256
+// records at once keeps the payload below 48 KiB while avoiding three out of
+// four TCP/TLS handshakes during backlog recovery.
+constexpr size_t kUploadBatchRecords = 256;
+constexpr size_t kUploadBodyBytes = 48 * 1024;
+// PSRAM is available on the production board.  If it is temporarily
+// unavailable, retain the old, internal-RAM-safe upload size rather than
+// turning a recovery upload into an allocation failure.
+constexpr size_t kFallbackUploadBatchRecords = 64;
+constexpr size_t kFallbackUploadBodyBytes = 16 * 1024;
 constexpr uint32_t kConnectRetryDelayMs = 5000;
 constexpr uint32_t kUploadProgressLogRecords = 512;
 constexpr uint32_t kUploadPersistEveryBatches = 8;
 // HTTPS certificate verification and the HTTP client execute on this worker's
 // call stack.  Keep headroom beyond the recorder's normal flash-only workload.
 constexpr uint32_t kHistoryTaskStackBytes = 12 * 1024;
-// HistoryRecord stays byte-for-byte compatible with existing flash logs. Its
-// old fixed flags value (1) is now a compact BMS identity slot; slot 1 remains
-// the legacy GOGO identity so records written by older firmware still upload.
+// Slot 1 is reserved for old records only. New samples always carry a BMS
+// identity captured at reception. Legacy records migrate before recording.
 constexpr uint8_t kLegacyDeviceSlot = 1;
 constexpr uint8_t kFirstBmsDeviceSlot = 2;
 constexpr size_t kBmsIdentityCount = 32;
@@ -56,7 +75,7 @@ struct SectorHeader {
 };
 
 struct HistoryRecord {
-    uint32_t timestamp;
+    uint64_t timestamp;
     uint16_t voltage_centi_v;
     int16_t power_w;
     uint8_t soc;
@@ -70,7 +89,7 @@ struct HistoryRecord {
 #pragma pack(pop)
 
 static_assert(sizeof(SectorHeader) == 16);
-static_assert(sizeof(HistoryRecord) == 20);
+static_assert(sizeof(HistoryRecord) == 24);
 constexpr uint32_t kRecordsPerSector =
     (kSectorBytes - sizeof(SectorHeader)) / sizeof(HistoryRecord);
 constexpr uint32_t kSectorCount = kPartitionBytes / kSectorBytes;
@@ -97,6 +116,11 @@ struct BmsIdentityRegistry {
 };
 
 BmsIdentityRegistry bms_identities = {};
+struct PendingRecord {
+    HistoryRecord record;
+    uint8_t address[6];
+};
+uint64_t last_record_timestamp;
 
 std::atomic_uint32_t next_sequence;
 std::atomic_uint32_t oldest_sequence;
@@ -161,29 +185,26 @@ bool save_bms_identities() {
     return true;
 }
 
-uint8_t bms_slot_for_current_peer() {
-    uint8_t address[6] = {};
-    if (!bms_ble_peer_address_copy(address)) return kLegacyDeviceSlot;
+uint8_t bms_slot_for_peer(const uint8_t address[6]) {
+    if (std::all_of(address, address + 6, [](uint8_t b) { return b == 0; })) return 0;
     for (uint8_t index = 0; index < bms_identities.count; ++index) {
         if (std::memcmp(bms_identities.identities[index].address, address,
-                        sizeof(address)) == 0)
+                        6) == 0)
             return bms_identities.identities[index].slot;
     }
     if (bms_identities.count >= kBmsIdentityCount) {
-        ESP_LOGW(TAG, "BMS identity registry full; using legacy tag");
-        return kLegacyDeviceSlot;
+        ESP_LOGW(TAG, "BMS identity registry full; sample cannot be attributed");
+        return 0;
     }
     BmsIdentity& identity = bms_identities.identities[bms_identities.count];
     identity.slot = static_cast<uint8_t>(kFirstBmsDeviceSlot + bms_identities.count);
-    std::memcpy(identity.address, address, sizeof(address));
+    std::memcpy(identity.address, address, 6);
     ++bms_identities.count;
     if (!save_bms_identities()) {
         --bms_identities.count;
-        return kLegacyDeviceSlot;
+        return 0;
     }
-    ESP_LOGI(TAG, "registered BMS slot=%u address=%02x:%02x:%02x:%02x:%02x:%02x",
-             identity.slot, address[5], address[4], address[3], address[2],
-             address[1], address[0]);
+    ESP_LOGI(TAG, "registered BMS identity slot=%u", identity.slot);
     return identity.slot;
 }
 
@@ -199,7 +220,7 @@ const char* influx_device_tag(uint8_t slot, char (&tag)[24]) {
             return tag;
         }
     }
-    return device_id;
+    return slot == kLegacyDeviceSlot ? device_id : nullptr;
 }
 
 bool valid_header(const SectorHeader& header, uint32_t sector_index) {
@@ -209,7 +230,7 @@ bool valid_header(const SectorHeader& header, uint32_t sector_index) {
 }
 
 bool valid_record(const HistoryRecord& record) {
-    return record.timestamp >= kEarliestValidEpoch && record.soc <= 100 &&
+    return record.timestamp >= static_cast<uint64_t>(kEarliestValidEpoch) * 1000000ULL && record.soc <= 100 &&
            record.flags != 0 &&
            record.crc == crc16(&record, offsetof(HistoryRecord, crc));
 }
@@ -232,13 +253,15 @@ uint32_t record_offset(uint32_t sequence) {
 }
 
 esp_err_t save_upload_state() {
-    esp_err_t result = nvs_set_u32(history_nvs_handle, "uplSeq", upload_cursor.load());
+    esp_err_t result = nvs_set_u32(history_nvs_handle, kUploadCursorKey, upload_cursor.load());
     if (result == ESP_OK) {
         result = nvs_set_u32(history_nvs_handle, "dropped", dropped_records.load());
     }
     if (result == ESP_OK) result = nvs_commit(history_nvs_handle);
     return result;
 }
+
+bool read_record(uint32_t sequence, HistoryRecord& record);
 
 esp_err_t scan_partition() {
     bool found = false;
@@ -263,22 +286,32 @@ esp_err_t scan_partition() {
     }
 
     uint32_t consumed_count = 0;
-    for (; consumed_count < kRecordsPerSector; ++consumed_count) {
+    last_record_timestamp = 0;
+    for (uint32_t index = 0; index < kRecordsPerSector; ++index) {
         HistoryRecord record = {};
         const uint32_t sequence = maximum_generation * kRecordsPerSector +
-                                  consumed_count;
+                                  index;
         ESP_RETURN_ON_ERROR(
             esp_partition_read(partition, record_offset(sequence), &record,
                                sizeof(record)),
             TAG, "read latest record");
-        if (erased_record(record)) break;
+        if (erased_record(record)) continue;
+        consumed_count = index + 1;
         if (!valid_record(record)) {
             ESP_LOGW(TAG, "skipping interrupted/corrupt record at sequence %" PRIu32,
                      sequence);
         }
+        else last_record_timestamp = std::max(last_record_timestamp, record.timestamp);
     }
     next_sequence = maximum_generation * kRecordsPerSector + consumed_count;
     oldest_sequence = minimum_generation * kRecordsPerSector;
+    // A reset may leave the newest sector empty or with only a torn record.
+    // Restore the monotonic clock from the preceding valid record in that case.
+    for (uint32_t sequence = next_sequence; !last_record_timestamp && sequence > oldest_sequence;) {
+        HistoryRecord record = {};
+        --sequence;
+        if (read_record(sequence, record)) last_record_timestamp = record.timestamp;
+    }
     return ESP_OK;
 }
 
@@ -312,8 +345,8 @@ esp_err_t prepare_sector(uint32_t generation) {
     const uint32_t oldest_generation =
         generation >= kSectorCount - 1 ? generation - (kSectorCount - 1) : 0;
     const uint32_t new_oldest = oldest_generation * kRecordsPerSector;
-    oldest_sequence = new_oldest;
-    adjust_upload_cursor_for_overwrite(new_oldest);
+    oldest_sequence = std::max(oldest_sequence.load(), new_oldest);
+    adjust_upload_cursor_for_overwrite(oldest_sequence.load());
     return ESP_OK;
 }
 
@@ -324,12 +357,14 @@ esp_err_t append_record(HistoryRecord& record) {
         ESP_RETURN_ON_ERROR(prepare_sector(sequence / kRecordsPerSector), TAG,
                             "prepare history sector");
     }
+    record.timestamp = std::max(record.timestamp, last_record_timestamp + 1);
     record.crc = crc16(&record, offsetof(HistoryRecord, crc));
-    ESP_RETURN_ON_ERROR(
-        esp_partition_write(partition, record_offset(sequence), &record,
-                            sizeof(record)),
-        TAG, "append history record");
+    const esp_err_t result = esp_partition_write(partition, record_offset(sequence),
+                                                &record, sizeof(record));
+    // NOR writes can fail after programming some bits. Never reuse this slot.
     next_sequence = sequence + 1;
+    last_record_timestamp = record.timestamp;
+    ESP_RETURN_ON_ERROR(result, TAG, "append history record");
     return ESP_OK;
 }
 
@@ -420,7 +455,7 @@ bool build_write_url(const Settings& settings, char* output,
                                  std::strncmp(settings.influx_url, "https://", 8) == 0;
     const int written = std::snprintf(
         output, output_size,
-        "%s%.*s/api/v2/write?org=%s&bucket=%s&precision=s",
+        "%s%.*s/api/v2/write?org=%s&bucket=%s&precision=us",
         has_http_scheme ? "" : "https://", static_cast<int>(base_length),
         settings.influx_url, org, bucket);
     return written > 0 && static_cast<size_t>(written) < output_size;
@@ -440,16 +475,20 @@ bool upload_batch() {
     }
     if (cursor >= end) return true;
 
+    size_t body_bytes = kUploadBodyBytes;
+    size_t batch_records = kUploadBatchRecords;
     auto* body = static_cast<char*>(
-        heap_caps_malloc(kUploadBodyBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_malloc(body_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!body) {
+        body_bytes = kFallbackUploadBodyBytes;
+        batch_records = kFallbackUploadBatchRecords;
         body = static_cast<char*>(
-            heap_caps_malloc(kUploadBodyBytes, MALLOC_CAP_8BIT));
+            heap_caps_malloc(body_bytes, MALLOC_CAP_8BIT));
     }
     if (!body) return false;
 
     const uint32_t batch_end = std::min<uint32_t>(
-        end, cursor + static_cast<uint32_t>(kUploadBatchRecords));
+        end, cursor + static_cast<uint32_t>(batch_records));
     size_t used = 0;
     uint32_t corrupt = 0;
     for (uint32_t sequence = cursor; sequence < batch_end; ++sequence) {
@@ -459,12 +498,19 @@ bool upload_batch() {
             continue;
         }
         char bms_tag[24] = {};
+        const char* identity = influx_device_tag(record.flags, bms_tag);
+        if (!identity) {
+            heap_caps_free(body);
+            last_http_status = -1;
+            ESP_LOGE(TAG, "history identity unavailable; keeping pending records");
+            return false;
+        }
         const int written = std::snprintf(
-            body + used, kUploadBodyBytes - used,
+            body + used, body_bytes - used,
             "gogo_bms,device=%s voltage_v=%.2f,power_w=%di,soc_percent=%ui,"
             "battery_temp_1_c=%.1f,battery_temp_2_c=%.1f,mos_temp_c=%.1f,"
-            "cell_diff_mv=%ui %" PRIu32 "\n",
-            influx_device_tag(record.flags, bms_tag),
+            "cell_diff_mv=%ui %" PRIu64 "\n",
+            identity,
             record.voltage_centi_v / 100.0f,
             static_cast<int>(record.power_w), static_cast<unsigned>(record.soc),
             record.battery_temp_1_deci_c / 10.0f,
@@ -472,7 +518,7 @@ bool upload_batch() {
             record.mos_temp_deci_c / 10.0f,
             static_cast<unsigned>(record.cell_diff_mv), record.timestamp);
         if (written <= 0 || static_cast<size_t>(written) >=
-                                kUploadBodyBytes - used) {
+                                body_bytes - used) {
             heap_caps_free(body);
             return false;
         }
@@ -553,19 +599,13 @@ bool upload_batch() {
 void history_task(void*) {
     bool was_connected = false;
     for (;;) {
-        HistoryRecord record = {};
-        if (xQueueReceive(record_queue, &record, pdMS_TO_TICKS(100)) == pdTRUE) {
-            record_busy = true;
-            const esp_err_t result = append_record(record);
-            if (result != ESP_OK) {
-                dropped_records.fetch_add(1);
-                ESP_LOGE(TAG, "append record: %s", esp_err_to_name(result));
-            }
-            record_busy = false;
-            inflight_records.fetch_sub(1);
-            while (xQueueReceive(record_queue, &record, 0) == pdTRUE) {
+        PendingRecord pending = {};
+        if (xQueueReceive(record_queue, &pending, pdMS_TO_TICKS(100)) == pdTRUE) {
+            do {
                 record_busy = true;
-                const esp_err_t queued_result = append_record(record);
+                pending.record.flags = bms_slot_for_peer(pending.address);
+                const esp_err_t queued_result = pending.record.flags ?
+                    append_record(pending.record) : ESP_ERR_INVALID_STATE;
                 if (queued_result != ESP_OK) {
                     dropped_records.fetch_add(1);
                     ESP_LOGE(TAG, "append queued record: %s",
@@ -573,7 +613,7 @@ void history_task(void*) {
                 }
                 record_busy = false;
                 inflight_records.fetch_sub(1);
-            }
+            } while (xQueueReceive(record_queue, &pending, 0) == pdTRUE);
         }
 
         const bool connected = network_sta_connected();
@@ -609,6 +649,141 @@ void history_task(void*) {
         }
     }
 }
+
+// Convert the earlier 2 MiB GOG2 layout without overwriting its source.
+// On 16MB, start at destination sector 128 (0x490000), after the old ring.
+esp_err_t migrate_two_mib_history() {
+    constexpr uint32_t source = 0x290000, source_bytes = 0x200000;
+    constexpr uint32_t source_sectors = source_bytes / kSectorBytes;
+    if (partition->address != 0x410000 || partition->size != 0x600000)
+        return ESP_ERR_INVALID_SIZE;
+    constexpr uint32_t first_generation = 128;
+    uint32_t minimum = UINT32_MAX, maximum = 0;
+    const auto valid_source_header = [](const SectorHeader& h, uint32_t index) {
+        return h.magic == kSectorMagic && h.generation % source_sectors == index &&
+            h.crc == crc16(&h, offsetof(SectorHeader, crc));
+    };
+    for (uint32_t index = 0; index < source_sectors; ++index) {
+        SectorHeader header = {};
+        ESP_RETURN_ON_ERROR(esp_flash_read(nullptr, &header, source + index * kSectorBytes,
+            sizeof(header)), TAG, "read 2 MiB header");
+        if (!valid_source_header(header, index)) continue;
+        minimum = std::min(minimum, header.generation);
+        maximum = std::max(maximum, header.generation);
+    }
+    uint32_t acknowledged = 0, old_cursor = 0, old_dropped = 0;
+    nvs_get_u32(history_nvs_handle, "uplSeq2", &old_cursor);
+    nvs_get_u32(history_nvs_handle, "dropped", &old_dropped);
+    next_sequence = oldest_sequence = upload_cursor = 0;
+    last_record_timestamp = 0;
+    dropped_records = old_dropped;
+    if (minimum != UINT32_MAX) {
+        if (maximum - minimum >= source_sectors) return ESP_ERR_INVALID_STATE;
+        next_sequence = first_generation * kRecordsPerSector;
+        oldest_sequence = next_sequence.load();
+        upload_cursor = next_sequence.load();
+        acknowledged = next_sequence;
+        auto buffer = std::unique_ptr<uint8_t, decltype(&std::free)>(
+            static_cast<uint8_t*>(std::malloc(kSectorBytes)), &std::free);
+        if (!buffer) return ESP_ERR_NO_MEM;
+        for (uint32_t gen = minimum; gen <= maximum; ++gen) {
+            ESP_RETURN_ON_ERROR(esp_flash_read(nullptr, buffer.get(),
+                source + (gen % source_sectors) * kSectorBytes, kSectorBytes), TAG, "read 2 MiB sector");
+            SectorHeader header;
+            std::memcpy(&header, buffer.get(), sizeof(header));
+            if (!valid_source_header(header, gen % source_sectors) || header.generation != gen) continue;
+            for (uint32_t index = 0; index < kRecordsPerSector; ++index) {
+                HistoryRecord record;
+                std::memcpy(&record, buffer.get() + sizeof(header) + index * sizeof(record), sizeof(record));
+                if (erased_record(record)) continue;
+                if (!valid_record(record)) { ++dropped_records; continue; }
+                ESP_RETURN_ON_ERROR(append_record(record), TAG, "migrate 2 MiB record");
+                if (gen * kRecordsPerSector + index < old_cursor) ++acknowledged;
+            }
+        }
+    }
+    upload_cursor = acknowledged;
+    return save_upload_state();
+}
+
+// Legacy source stays intact until conversion and its cursor are committed.
+// Read by physical address: the source is outside the new 16MB partition.
+esp_err_t migrate_legacy_history() {
+    uint8_t version = 0;
+    nvs_get_u8(history_nvs_handle, "fmtVer", &version);
+    if (version == 2) {
+        uint32_t source_address = 0x290000; // GOG2 before layout markers existed.
+        nvs_get_u32(history_nvs_handle, "fmtAddr", &source_address);
+        if (source_address == partition->address) return ESP_OK;
+        if (source_address != 0x290000) return ESP_ERR_INVALID_STATE;
+        ESP_RETURN_ON_ERROR(migrate_two_mib_history(), TAG, "expand 2 MiB history");
+        ESP_RETURN_ON_ERROR(nvs_set_u32(history_nvs_handle, "fmtAddr", partition->address), TAG, "set history layout");
+        return nvs_commit(history_nvs_handle);
+    }
+    constexpr uint32_t legacy_sectors = kLegacyPartitionBytes / kSectorBytes;
+    constexpr uint32_t legacy_records = (kSectorBytes - sizeof(SectorHeader)) / 20;
+    constexpr uint32_t converted_bytes =
+        ((legacy_sectors * legacy_records + kRecordsPerSector - 1) / kRecordsPerSector) * kSectorBytes;
+    const bool destination_before_source = partition->address + converted_bytes <= kLegacyPartitionAddress;
+    const bool destination_after_source = partition->address >= kLegacyPartitionAddress + kLegacyPartitionBytes;
+    if (!destination_before_source && !destination_after_source) return ESP_ERR_INVALID_SIZE;
+    uint32_t minimum = UINT32_MAX, maximum = 0;
+    const auto legacy_header = [](const SectorHeader& h, uint32_t index) {
+        return h.magic == kLegacySectorMagic && h.generation % legacy_sectors == index &&
+            h.crc == crc16(&h, offsetof(SectorHeader, crc));
+    };
+    for (uint32_t i = 0; i < legacy_sectors; ++i) {
+        SectorHeader header = {};
+        ESP_RETURN_ON_ERROR(esp_flash_read(nullptr, &header, kLegacyPartitionAddress + i * kSectorBytes,
+            sizeof(header)), TAG, "read legacy header");
+        if (!legacy_header(header, i)) continue;
+        minimum = std::min(minimum, header.generation);
+        maximum = std::max(maximum, header.generation);
+    }
+    if (minimum != UINT32_MAX) {
+        if (maximum - minimum >= legacy_sectors) return ESP_ERR_INVALID_STATE;
+        auto buffer = std::unique_ptr<uint8_t, decltype(&std::free)>(
+            static_cast<uint8_t*>(std::malloc(kSectorBytes)), &std::free);
+        if (!buffer) return ESP_ERR_NO_MEM;
+        uint32_t old_cursor = minimum * legacy_records;
+        uint32_t old_dropped = 0, acknowledged = 0;
+        nvs_get_u32(history_nvs_handle, "uplSeq", &old_cursor);
+        nvs_get_u32(history_nvs_handle, "dropped", &old_dropped);
+        next_sequence = oldest_sequence = upload_cursor = 0;
+        dropped_records = old_dropped;
+        last_record_timestamp = 0;
+        for (uint32_t gen = minimum; gen <= maximum; ++gen) {
+            ESP_RETURN_ON_ERROR(esp_flash_read(nullptr, buffer.get(),
+                kLegacyPartitionAddress + (gen % legacy_sectors) * kSectorBytes, kSectorBytes),
+                TAG, "read legacy sector");
+            SectorHeader header;
+            std::memcpy(&header, buffer.get(), sizeof(header));
+            if (!legacy_header(header, gen % legacy_sectors) || header.generation != gen) continue;
+            for (uint32_t index = 0; index < legacy_records; ++index) {
+                const uint8_t* raw = buffer.get() + sizeof(SectorHeader) + index * 20;
+                if (std::all_of(raw, raw + 20, [](uint8_t b) { return b == 0xff; })) break;
+                uint32_t seconds;
+                uint16_t expected_crc;
+                std::memcpy(&seconds, raw, 4);
+                std::memcpy(&expected_crc, raw + 18, 2);
+                if (seconds < kEarliestValidEpoch || raw[8] > 100 || !raw[17] ||
+                    expected_crc != crc16(raw, 18)) { ++dropped_records; continue; }
+                HistoryRecord record = {};
+                record.timestamp = static_cast<uint64_t>(seconds) * 1000000ULL;
+                std::memcpy(&record.voltage_centi_v, raw + 4, 16);
+                ESP_RETURN_ON_ERROR(append_record(record), TAG, "migrate record");
+                if (gen * legacy_records + index < old_cursor) ++acknowledged;
+            }
+        }
+        upload_cursor = acknowledged;
+        ESP_RETURN_ON_ERROR(save_upload_state(), TAG, "save migrated cursor");
+        ESP_LOGI(TAG, "legacy history migrated: stored=%lu acknowledged=%lu",
+            static_cast<unsigned long>(next_sequence.load()), static_cast<unsigned long>(acknowledged));
+    }
+    ESP_RETURN_ON_ERROR(nvs_set_u32(history_nvs_handle, "fmtAddr", partition->address), TAG, "set history layout");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(history_nvs_handle, "fmtVer", 2), TAG, "set history format");
+    return nvs_commit(history_nvs_handle);
+}
 }  // namespace
 
 esp_err_t bms_history_init(const Settings& settings) {
@@ -616,7 +791,8 @@ esp_err_t bms_history_init(const Settings& settings) {
                                          ESP_PARTITION_SUBTYPE_ANY,
                                          kPartitionLabel);
     if (!partition || partition->size != kPartitionBytes) {
-        ESP_LOGE(TAG, "missing 512 KiB '%s' partition", kPartitionLabel);
+        ESP_LOGE(TAG, "missing %lu MiB '%s' partition; full partition-table flash required",
+            static_cast<unsigned long>(kPartitionBytes / (1024 * 1024)), kPartitionLabel);
         return ESP_ERR_NOT_FOUND;
     }
     settings_lock = xSemaphoreCreateMutexStatic(&settings_lock_storage);
@@ -626,11 +802,12 @@ esp_err_t bms_history_init(const Settings& settings) {
     ESP_RETURN_ON_ERROR(nvs_open(kNvsNamespace, NVS_READWRITE, &history_nvs_handle), TAG,
                         "open history metadata");
     load_bms_identities();
+    ESP_RETURN_ON_ERROR(migrate_legacy_history(), TAG, "migrate legacy history");
     ESP_RETURN_ON_ERROR(scan_partition(), TAG, "scan history partition");
 
     uint32_t cursor = oldest_sequence.load();
     uint32_t dropped = 0;
-    nvs_get_u32(history_nvs_handle, "uplSeq", &cursor);
+    nvs_get_u32(history_nvs_handle, kUploadCursorKey, &cursor);
     nvs_get_u32(history_nvs_handle, "dropped", &dropped);
     const uint32_t oldest = oldest_sequence.load();
     const uint32_t next = next_sequence.load();
@@ -649,11 +826,13 @@ esp_err_t bms_history_init(const Settings& settings) {
         std::snprintf(device_id, sizeof(device_id), "gogo_%02x%02x%02x%02x%02x%02x",
                       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
-    record_queue = xQueueCreate(16, sizeof(HistoryRecord));
+    record_queue = xQueueCreateWithCaps(64, sizeof(PendingRecord), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!record_queue) return ESP_ERR_NO_MEM;
     if (xTaskCreate(history_task, "bms_history", kHistoryTaskStackBytes,
                     nullptr, 5, nullptr) !=
         pdPASS) {
+        vQueueDeleteWithCaps(record_queue);
+        record_queue = nullptr;
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG,
@@ -672,12 +851,16 @@ void bms_history_set_settings(const Settings& settings) {
     upload_failed = false;
 }
 
-bool bms_history_record(const BmsData& data) {
+bool bms_history_record(const BmsData& data, const uint8_t address[6], uint64_t timestamp_us) {
     if (!record_queue || !data.valid) return false;
-    const time_t timestamp = std::time(nullptr);
-    if (timestamp < kEarliestValidEpoch || timestamp > UINT32_MAX) return false;
-    HistoryRecord record = {};
-    record.timestamp = static_cast<uint32_t>(timestamp);
+    if (!address || timestamp_us < static_cast<uint64_t>(kEarliestValidEpoch) * 1000000ULL) {
+        ++dropped_records;
+        return false;
+    }
+    PendingRecord pending = {};
+    HistoryRecord& record = pending.record;
+    record.timestamp = timestamp_us;
+    std::memcpy(pending.address, address, 6);
     record.voltage_centi_v = static_cast<uint16_t>(std::clamp<long>(
         std::lround(data.total_voltage * 100.0f), 0, UINT16_MAX));
     record.power_w = static_cast<int16_t>(std::clamp<long>(
@@ -691,11 +874,8 @@ bool bms_history_record(const BmsData& data) {
         std::lround(data.temperature_c[2] * 10.0f), INT16_MIN, INT16_MAX));
     record.cell_diff_mv = static_cast<uint16_t>(std::clamp<long>(
         std::lround(data.cell_diff_mv), 0, UINT16_MAX));
-    // Slot 1 preserves the old GOGO-MAC tag for records created before this
-    // firmware or during the rare interval before a peer address is available.
-    record.flags = bms_slot_for_current_peer();
     inflight_records.fetch_add(1);
-    if (xQueueSend(record_queue, &record, 0) == pdTRUE) return true;
+    if (xQueueSend(record_queue, &pending, 0) == pdTRUE) return true;
     inflight_records.fetch_sub(1);
     dropped_records.fetch_add(1);
     ESP_LOGW(TAG, "record queue full; sample dropped");

@@ -22,7 +22,7 @@ void bms_history_set_settings(const Settings& settings);
 // Called once for every newly parsed JK status frame while the instrument app
 // is active. The function only queues a compact record; flash I/O is performed
 // by the component worker task.
-bool bms_history_record(const BmsData& data);
+bool bms_history_record(const BmsData& data, const uint8_t address[6], uint64_t timestamp_us);
 
 // Upload windows are owned by pages that have requested STA connectivity.
 // No upload is attempted while the BMS instrument is active.

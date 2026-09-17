@@ -6,6 +6,7 @@
 constexpr std::size_t APP_MAX_CELLS = 32;
 constexpr std::size_t APP_WEATHER_HOURS = 13;
 constexpr std::size_t APP_WIFI_PROFILE_COUNT = 5;
+constexpr std::size_t APP_BMS_PROFILE_COUNT = 2;
 constexpr std::size_t APP_NAS_DISK_COUNT = 6;
 constexpr std::size_t APP_MAX_LAUNCHER_APPS = 8;
 
@@ -18,6 +19,11 @@ struct Settings {
     uint32_t sleep_sec = 300;
     uint32_t screen_sleep_sec = 60;
     char bms_name[32] = "JK_BMS";
+    // Slot 0 inherits the legacy name on migration. Prefer MAC binding when
+    // both boards advertise the same name; an empty MAC uses the name filter.
+    char bms_names[APP_BMS_PROFILE_COUNT][32] = {"JK_BMS", ""};
+    char bms_addresses[APP_BMS_PROFILE_COUNT][18] = {};
+    uint8_t bms_selected = 0;
     uint8_t brightness = 100;
     bool display_rotation_180 = false;
     uint8_t gps_update_hz = 10;
@@ -60,8 +66,8 @@ struct Settings {
     char nas_username[32] = {};
     char nas_password[64] = {};
     bool camera_enabled = true;
-    // 0: 240 x 240; 1: 160 x 120. RGB565 avoids a JPEG decoder and keeps
-    // preview latency low on the 240 x 320 display.
+    // 0: 320 x 240; 1: 160 x 120. Capture JPEG in PSRAM, decode and rotate
+    // RGB565 for the portrait display.
     uint8_t camera_resolution = 0;
     bool camera_mirror = false;
     bool camera_flip = false;

@@ -46,15 +46,19 @@ bool parse_jk_ble(const uint8_t* frame, size_t length, BmsData& data,
     for (size_t index = 0; index < kLegacyFrameLength - 1; ++index) checksum += frame[index];
     if (checksum != frame[kLegacyFrameLength - 1]) return false;
 
+    const bool new_32s = layout == JkFrameLayout::NEW_32S;
+    const uint32_t enabled_cells = u32_le(frame, new_32s ? 70 : 54);
+    // Keep the existing 24-slot support. A low/zero voltage is a measurement,
+    // not evidence that an enabled physical cell has disappeared.
     for (uint8_t index = 0; index < 24; ++index) {
         const uint16_t millivolts = u16_le(frame, 6 + index * 2);
-        if (millivolts >= 2000 && millivolts <= 5000 && data.cell_count < APP_MAX_CELLS) {
-            data.cell_voltage[data.cell_count++] = millivolts * 0.001f;
+        if ((enabled_cells & (1UL << index)) || (!enabled_cells && millivolts)) {
+            data.cell_voltage[index] = millivolts * 0.001f;
+            data.cell_count = index + 1;
         }
     }
     if (!data.cell_count) return false;
 
-    const bool new_32s = layout == JkFrameLayout::NEW_32S;
     const size_t offset = new_32s ? 32 : 0;
     data.total_voltage = u32_le(frame, 118 + offset) * 0.001f;
     data.current = static_cast<int32_t>(u32_le(frame, 126 + offset)) * 0.001f;

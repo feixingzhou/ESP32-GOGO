@@ -10,6 +10,7 @@
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -31,11 +32,9 @@ double longitude;
 char district[64] = {};
 
 struct ResponseBuffer { char data[8192]; size_t used; bool overflow; };
-// The weather task starts its HTTPS request as soon as STA receives an IP.
-// Keeping this 8 KiB response body on that task's stack overflowed it before
-// esp_http_client/cJSON could run. There is only one weather worker, so a
-// module buffer is safe and keeps the task stack for TLS and parser frames.
-ResponseBuffer response_buffer;
+// Task-only response storage belongs in PSRAM, never on the TLS call stack
+// or in the internal BSS needed by Wi-Fi and the HTTP server.
+ResponseBuffer* response_buffer;
 
 esp_err_t http_event(esp_http_client_event_t* event) {
     auto* response = static_cast<ResponseBuffer*>(event->user_data);
@@ -57,11 +56,12 @@ bool number(cJSON* object, const char* name, double& output) {
 }
 
 bool request(const char* url) {
-    std::memset(&response_buffer, 0, sizeof(response_buffer));
+    if (!response_buffer) return false;
+    std::memset(response_buffer, 0, sizeof(*response_buffer));
     esp_http_client_config_t config = {};
     config.url = url;
     config.event_handler = http_event;
-    config.user_data = &response_buffer;
+    config.user_data = response_buffer;
     config.timeout_ms = 12000;
     config.crt_bundle_attach = esp_crt_bundle_attach;
     config.buffer_size = 1024;
@@ -70,7 +70,7 @@ bool request(const char* url) {
     const esp_err_t result = esp_http_client_perform(client);
     const int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
-    return result == ESP_OK && status == 200 && !response_buffer.overflow;
+    return result == ESP_OK && status == 200 && !response_buffer->overflow;
 }
 
 bool fetch() {
@@ -89,7 +89,7 @@ bool fetch() {
         lat, lon);
     if (!request(url)) return false;
 
-    cJSON* root = cJSON_ParseWithLength(response_buffer.data, response_buffer.used);
+    cJSON* root = cJSON_ParseWithLength(response_buffer->data, response_buffer->used);
     cJSON* current = root ? cJSON_GetObjectItemCaseSensitive(root, "current") : nullptr;
     if (!cJSON_IsObject(current)) { cJSON_Delete(root); return false; }
     WeatherState parsed;
@@ -134,7 +134,7 @@ bool fetch() {
         "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.7f&longitude=%.7f&current=us_aqi",
         lat, lon);
     if (request(url)) {
-        root = cJSON_ParseWithLength(response_buffer.data, response_buffer.used);
+        root = cJSON_ParseWithLength(response_buffer->data, response_buffer->used);
         current = root ? cJSON_GetObjectItemCaseSensitive(root, "current") : nullptr;
         if (cJSON_IsObject(current) && number(current, "us_aqi", value)) {
             parsed.us_aqi = static_cast<int16_t>(std::lround(value));
@@ -152,7 +152,12 @@ bool fetch() {
 void weather_task(void*) {
     while (running) {
         if (network_sta_connected() && refresh_requested.exchange(false)) {
-            fetch();
+            response_buffer = static_cast<ResponseBuffer*>(heap_caps_malloc(
+                sizeof(ResponseBuffer), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (response_buffer) fetch();
+            else ESP_LOGW(TAG, "no PSRAM for weather response");
+            heap_caps_free(response_buffer);
+            response_buffer = nullptr;
             fetch_revision.fetch_add(1, std::memory_order_relaxed);
         }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60000));

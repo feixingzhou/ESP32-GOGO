@@ -15,7 +15,8 @@ namespace {
 constexpr const char* TAG = "gallery";
 constexpr size_t kMaxImages = 48;
 constexpr size_t kHeaderSize = 12;
-char files[kMaxImages][80];
+using ImagePath = char[160];
+ImagePath* files;
 size_t file_count;
 size_t current;
 uint32_t interval_ms = 10000;
@@ -86,11 +87,20 @@ bool render() {
 }
 
 esp_err_t gallery_enter(uint16_t seconds) {
+    if (!files) {
+        files = static_cast<ImagePath*>(heap_caps_calloc(
+            kMaxImages, sizeof(ImagePath), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!files) return ESP_ERR_NO_MEM;
+    }
     interval_ms = std::clamp<uint16_t>(seconds, 5, 60) * 1000U;
     scan();
     // Do not pause LVGL until there is something for the gallery to show.
     // The caller does not enter the gallery module when this returns an error.
-    if (!file_count) return ESP_ERR_NOT_FOUND;
+    if (!file_count) {
+        heap_caps_free(files);
+        files = nullptr;
+        return ESP_ERR_NOT_FOUND;
+    }
     display_pause_ui();
     active = true;
     const esp_err_t clear_result = display_clear();
@@ -102,6 +112,9 @@ esp_err_t gallery_enter(uint16_t seconds) {
 
 void gallery_exit() {
     active = false;
+    heap_caps_free(files);
+    files = nullptr;
+    file_count = 0;
     // Release the 150 KB PSRAM canvas so the camera and other modules can
     // reuse it; the next gallery session allocates it lazily again.
     heap_caps_free(image_pixels);

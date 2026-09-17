@@ -9,13 +9,18 @@
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "settings_patch.h"
 
 namespace {
 constexpr const char* TAG = "storage";
 constexpr const char* kNamespace = "bmsmon";
 constexpr const char* kMountPath = "/littlefs";
-constexpr uint16_t kSettingsVersion = 8;
+constexpr uint16_t kSettingsVersion = 9;
 bool mounted;
+StaticSemaphore_t save_mutex_storage;
+SemaphoreHandle_t save_mutex;
 
 template <size_t N>
 void get_string(nvs_handle_t handle, const char* key, char (&value)[N]) {
@@ -30,11 +35,14 @@ esp_err_t set_string(nvs_handle_t handle, const char* key, const char (&value)[N
 }
 
 esp_err_t app_storage_init() {
+    save_mutex = xSemaphoreCreateMutexStatic(&save_mutex_storage);
     esp_err_t result = nvs_flash_init();
     if (result == ESP_ERR_NVS_NO_FREE_PAGES ||
         result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "erase incompatible NVS");
-        result = nvs_flash_init();
+        // Preserve credentials, BMS identities and acknowledged upload state.
+        // Recovery/erase is an explicit maintenance operation, not automatic.
+        ESP_LOGE(TAG, "NVS needs maintenance; refusing to erase saved data");
+        return result;
     }
     ESP_RETURN_ON_ERROR(result, TAG, "initialize NVS");
 
@@ -85,6 +93,18 @@ esp_err_t app_storage_load(Settings& value) {
     if (nvs_get_u32(handle, "screenSleep", &u32) == ESP_OK) loaded.screen_sleep_sec = u32;
     get_string(handle, "bmsName", loaded.bms_name);
     if (loaded.bms_name[0] == '\0') std::strcpy(loaded.bms_name, "JK_BMS");
+    strlcpy(loaded.bms_names[0], loaded.bms_name, sizeof(loaded.bms_names[0]));
+    if (version >= 9) {
+        for (size_t index = 0; index < APP_BMS_PROFILE_COUNT; ++index) {
+            char key[16];
+            std::snprintf(key, sizeof(key), "bmsName%u", static_cast<unsigned>(index));
+            get_string(handle, key, loaded.bms_names[index]);
+            std::snprintf(key, sizeof(key), "bmsMac%u", static_cast<unsigned>(index));
+            get_string(handle, key, loaded.bms_addresses[index]);
+        }
+        if (nvs_get_u8(handle, "bmsSel", &u8) == ESP_OK && u8 < APP_BMS_PROFILE_COUNT)
+            loaded.bms_selected = u8;
+    }
     if (nvs_get_u32(handle, "bright", &u32) == ESP_OK) loaded.brightness = std::min<uint32_t>(u32, 100);
     if (nvs_get_i8(handle, "rot180", &i8) == ESP_OK) loaded.display_rotation_180 = i8 != 0;
     if (nvs_get_u8(handle, "gpsHz", &u8) == ESP_OK) loaded.gps_update_hz = u8;
@@ -201,7 +221,7 @@ esp_err_t app_storage_load(Settings& value) {
     return ESP_OK;
 }
 
-esp_err_t app_storage_save(const Settings& value) {
+static esp_err_t save_settings_unlocked(const Settings& value) {
     nvs_handle_t handle;
     ESP_RETURN_ON_ERROR(nvs_open(kNamespace, NVS_READWRITE, &handle), TAG, "open settings");
     esp_err_t result = ESP_OK;
@@ -209,6 +229,14 @@ esp_err_t app_storage_save(const Settings& value) {
     SAVE(nvs_set_u32(handle, "sleepSec", value.sleep_sec));
     SAVE(nvs_set_u32(handle, "screenSleep", value.screen_sleep_sec));
     SAVE(set_string(handle, "bmsName", value.bms_name));
+    for (size_t index = 0; index < APP_BMS_PROFILE_COUNT; ++index) {
+        char key[16];
+        std::snprintf(key, sizeof(key), "bmsName%u", static_cast<unsigned>(index));
+        SAVE(nvs_set_str(handle, key, value.bms_names[index]));
+        std::snprintf(key, sizeof(key), "bmsMac%u", static_cast<unsigned>(index));
+        SAVE(nvs_set_str(handle, key, value.bms_addresses[index]));
+    }
+    SAVE(nvs_set_u8(handle, "bmsSel", value.bms_selected < APP_BMS_PROFILE_COUNT ? value.bms_selected : 0));
     SAVE(nvs_set_u32(handle, "bright", value.brightness));
     SAVE(nvs_set_i8(handle, "rot180", value.display_rotation_180));
     SAVE(nvs_set_u8(handle, "gpsHz", value.gps_update_hz));
@@ -289,6 +317,23 @@ esp_err_t app_storage_save(const Settings& value) {
     if (result == ESP_OK) result = nvs_commit(handle);
 #undef SAVE
     nvs_close(handle);
+    return result;
+}
+
+esp_err_t app_storage_save(const Settings& value) {
+    xSemaphoreTake(save_mutex, portMAX_DELAY);
+    const esp_err_t result = save_settings_unlocked(value);
+    xSemaphoreGive(save_mutex);
+    return result;
+}
+
+esp_err_t app_storage_apply_patch(const Settings& base, const Settings& edit, bool network_changed) {
+    xSemaphoreTake(save_mutex, portMAX_DELAY);
+    Settings merged = app_settings_copy();
+    apply_settings_patch(merged, base, edit);
+    const esp_err_t result = save_settings_unlocked(merged);
+    if (result == ESP_OK) app_settings_request_update(merged, network_changed);
+    xSemaphoreGive(save_mutex);
     return result;
 }
 

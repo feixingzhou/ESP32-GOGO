@@ -253,7 +253,9 @@ esp_err_t display_clear(void) {
     // A fixed-size black-fill buffer lives in internal (DMA-capable) RAM for the
     // whole firmware lifetime, so clearing never races the heap for a transient
     // allocation that can fail with ESP_ERR_NO_MEM under memory pressure.
-    constexpr int kClearRowsPerChunk = 32;
+    // Clearing is infrequent; four rows save 13 KiB of always-resident SRAM.
+    // The normal LVGL double buffers remain 32 lines in PSRAM.
+    constexpr int kClearRowsPerChunk = 4;
     static uint16_t s_clear_chunk[BOARD_LCD_WIDTH * kClearRowsPerChunk] = {0};
     esp_err_t result = ESP_OK;
     for (int y = 0; y < BOARD_LCD_HEIGHT && result == ESP_OK;

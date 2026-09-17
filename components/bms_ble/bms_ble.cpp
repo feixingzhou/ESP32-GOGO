@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cstdio>
+#include <sys/time.h>
+#include "esp_timer.h"
 
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -27,11 +30,33 @@ constexpr size_t kNotificationSize = 512;
 constexpr size_t kNotificationQueueDepth = 8;
 
 struct NotificationChunk {
+    uint32_t generation;
+    uint64_t timestamp_us;
+    uint8_t address[6];
     uint16_t length;
     uint8_t bytes[kNotificationSize];
 };
 
 char target_prefix[32] = "JK_BMS";
+char requested_prefix[32] = "JK_BMS";
+char requested_mac[18] = {};
+char requested_excluded_mac[18] = {};
+uint8_t target_address[6] = {};
+uint8_t excluded_address[6] = {};
+bool target_has_address;
+bool target_has_exclusion;
+bool host_synced;
+std::atomic_uint32_t generation{1};
+uint32_t host_generation;
+uint32_t parser_generation;
+uint32_t phase_started_ms;
+uint32_t last_request_ms;
+uint8_t info_attempts;
+std::atomic_uint32_t last_status_ms;
+ble_npl_callout watchdog;
+ble_npl_event control_event;
+BmsSampleSink sample_sink;
+NotificationChunk sample_context;
 uint8_t own_address_type;
 uint16_t connection_handle = BLE_HS_CONN_HANDLE_NONE;
 uint16_t service_start;
@@ -56,6 +81,27 @@ size_t receive_length;
 bool status_logged;
 
 int gap_event(ble_gap_event* event, void* context);
+esp_err_t send_request(uint8_t command);
+uint32_t now_ms() { return esp_timer_get_time() / 1000ULL; }
+void* session_context() { return reinterpret_cast<void*>(static_cast<uintptr_t>(host_generation)); }
+bool live_session(uint16_t conn, void* context) {
+    return enabled && conn == connection_handle &&
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context)) == generation.load();
+}
+void invalidate_data() {
+    xSemaphoreTake(data_mutex, portMAX_DELAY);
+    connected = false;
+    device_info_received = false;
+    last_status_ms = 0;
+    latest_data = {};
+    ++data_revision;
+    xSemaphoreGive(data_mutex);
+}
+void recover_connection(const char* reason) {
+    ESP_LOGW(TAG, "recover BLE: %s", reason);
+    ++generation;
+    invalidate_data();
+}
 
 bool uuid_matches_service(const ble_uuid_t* uuid) {
     return uuid->type == BLE_UUID_TYPE_16 && ble_uuid_u16(uuid) == 0xFFE0;
@@ -66,24 +112,29 @@ bool uuid_matches_characteristic(const ble_uuid_t* uuid) {
 }
 
 void start_scan() {
-    if (!enabled || connected) return;
+    if (!enabled || connected || !host_synced || host_generation != generation ||
+        connection_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_active()) return;
     ble_gap_disc_params parameters = {};
     parameters.passive = 0;
-    parameters.filter_duplicates = 1;
+    parameters.filter_duplicates = 0;
     parameters.itvl = 0x60;
     parameters.window = 0x40;
-    const int result = ble_gap_disc(own_address_type, BLE_HS_FOREVER, &parameters, gap_event, nullptr);
+    const int result = ble_gap_disc(own_address_type, BLE_HS_FOREVER, &parameters, gap_event, session_context());
     if (result && result != BLE_HS_EALREADY) ESP_LOGE(TAG, "scan failed: %d", result);
     else if (!result) ESP_LOGI(TAG, "scanning for name containing '%s'", target_prefix);
 }
 
-int subscription_written(uint16_t, const ble_gatt_error* error, ble_gatt_attr*, void*) {
+int subscription_written(uint16_t conn, const ble_gatt_error* error, ble_gatt_attr*, void* context) {
+    if (!live_session(conn, context)) return 0;
     if (error->status) {
         ESP_LOGE(TAG, "subscribe failed: %d", error->status);
         ble_gap_terminate(connection_handle, BLE_ERR_REM_USER_CONN_TERM);
         return 0;
     }
     connected = true;
+    phase_started_ms = now_ms();
+    last_request_ms = phase_started_ms - 3000;
+    info_attempts = 0;
     ESP_LOGI(TAG, "JK notifications enabled; write=0x%04x notify=0x%04x cccd=0x%04x",
              write_handle, notify_handle, cccd_handle);
     return 0;
@@ -97,12 +148,14 @@ void subscribe() {
     }
     const uint8_t value[] = {1, 0};
     const int result = ble_gattc_write_flat(connection_handle, cccd_handle, value, sizeof(value),
-                                            subscription_written, nullptr);
-    if (result) ESP_LOGE(TAG, "subscribe failed: %d", result);
+                                            subscription_written, session_context());
+    if (result) recover_connection("subscribe could not start");
 }
 
-int descriptor_discovered(uint16_t, const ble_gatt_error* error, uint16_t,
-                          const ble_gatt_dsc* descriptor, void*) {
+int descriptor_discovered(uint16_t conn, const ble_gatt_error* error, uint16_t,
+                          const ble_gatt_dsc* descriptor, void* context) {
+    if (!live_session(conn, context)) return 0;
+    if (error->status && error->status != BLE_HS_EDONE) { recover_connection("descriptor discovery"); return 0; }
     if (error->status == 0 && descriptor && descriptor->uuid.u.type == BLE_UUID_TYPE_16 &&
         ble_uuid_u16(&descriptor->uuid.u) == BLE_GATT_DSC_CLT_CFG_UUID16 &&
         cccd_handle == kInvalidHandle) cccd_handle = descriptor->handle;
@@ -111,7 +164,9 @@ int descriptor_discovered(uint16_t, const ble_gatt_error* error, uint16_t,
 }
 
 int characteristic_discovered(uint16_t conn, const ble_gatt_error* error,
-                              const ble_gatt_chr* characteristic, void*) {
+                              const ble_gatt_chr* characteristic, void* context) {
+    if (!live_session(conn, context)) return 0;
+    if (error->status && error->status != BLE_HS_EDONE) { recover_connection("characteristic discovery"); return 0; }
     if (error->status == 0 && characteristic && uuid_matches_characteristic(&characteristic->uuid.u)) {
         if ((characteristic->properties & (BLE_GATT_CHR_PROP_WRITE | BLE_GATT_CHR_PROP_WRITE_NO_RSP)) &&
             write_handle == kInvalidHandle) {
@@ -125,14 +180,17 @@ int characteristic_discovered(uint16_t conn, const ble_gatt_error* error,
             ESP_LOGE(TAG, "JK write/notify characteristic missing");
             ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
         } else {
-            ble_gattc_disc_all_dscs(conn, notify_handle, service_end, descriptor_discovered, nullptr);
+            if (ble_gattc_disc_all_dscs(conn, notify_handle, service_end, descriptor_discovered, session_context()))
+                recover_connection("descriptor discovery could not start");
         }
     }
     return 0;
 }
 
 int service_discovered(uint16_t conn, const ble_gatt_error* error,
-                       const ble_gatt_svc* service, void*) {
+                       const ble_gatt_svc* service, void* context) {
+    if (!live_session(conn, context)) return 0;
+    if (error->status && error->status != BLE_HS_EDONE) { recover_connection("service discovery"); return 0; }
     if (error->status == 0 && service && uuid_matches_service(&service->uuid.u)) {
         char uuid[BLE_UUID_STR_LEN];
         ESP_LOGI(TAG, "JK service %s handles=0x%04x-0x%04x",
@@ -144,7 +202,8 @@ int service_discovered(uint16_t conn, const ble_gatt_error* error,
         if (!service_start) {
             ESP_LOGE(TAG, "JK service FFE0 missing");
             ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
-        } else ble_gattc_disc_all_chrs(conn, service_start, service_end, characteristic_discovered, nullptr);
+        } else if (ble_gattc_disc_all_chrs(conn, service_start, service_end, characteristic_discovered, session_context()))
+            recover_connection("characteristic discovery could not start");
     }
     return 0;
 }
@@ -184,8 +243,15 @@ void consume_notification(const uint8_t* bytes, size_t length) {
         if (receive_buffer[4] == 0x03) {
             JkDeviceInfo info;
             if (jk_parse_device_info(receive_buffer, 300, info)) {
+                xSemaphoreTake(data_mutex, portMAX_DELAY);
+                if (!enabled || parser_generation != generation) {
+                    xSemaphoreGive(data_mutex);
+                    return;
+                }
                 frame_layout = info.layout;
-                if (!device_info_received.exchange(true)) {
+                const bool first_info = !device_info_received.exchange(true);
+                xSemaphoreGive(data_mutex);
+                if (first_info) {
                     ESP_LOGI(TAG, "device model=%s hw=%s sw=%s layout=%s", info.model,
                              info.hardware, info.software,
                              info.layout == JkFrameLayout::NEW_32S ? "32S" : "24S");
@@ -193,11 +259,15 @@ void consume_notification(const uint8_t* bytes, size_t length) {
             }
         } else if (receive_buffer[4] == 0x02) {
             BmsData parsed;
-            if (jk_parse_frame(receive_buffer, 300, parsed, frame_layout)) {
+            if (device_info_received && jk_parse_frame(receive_buffer, 300, parsed, frame_layout)) {
                 xSemaphoreTake(data_mutex, portMAX_DELAY);
-                latest_data = parsed;
+                if (enabled && parser_generation == generation) {
+                    latest_data = parsed;
+                    last_status_ms = now_ms();
+                    ++data_revision;
+                    if (sample_sink) sample_sink(parsed, sample_context.address, sample_context.timestamp_us);
+                }
                 xSemaphoreGive(data_mutex);
-                data_revision.fetch_add(1, std::memory_order_relaxed);
                 if (!status_logged) {
                     status_logged = true;
                     ESP_LOGI(TAG, "status: %.2f V %.2f A SOC=%u%% cells=%u",
@@ -215,19 +285,17 @@ void notification_parser_task(void*) {
     NotificationChunk chunk = {};
     for (;;) {
         if (xQueueReceive(notification_queue, &chunk, portMAX_DELAY) != pdTRUE) continue;
-        if (chunk.length == 0) {
+        if (chunk.length == 0 || chunk.generation != parser_generation) {
             reset_receive_state();
-            continue;
+            frame_layout = JkFrameLayout::NEW_32S;
+            parser_generation = chunk.generation;
         }
+        if (!chunk.length || !enabled || chunk.generation != generation) continue;
+        sample_context = chunk;
         consume_notification(chunk.bytes, chunk.length);
     }
 }
 
-void queue_parser_reset() {
-    if (!notification_queue) return;
-    const NotificationChunk reset = {};
-    xQueueSend(notification_queue, &reset, 0);
-}
 
 uint64_t pack_address(const uint8_t address[6]) {
     uint64_t packed = 0;
@@ -249,29 +317,36 @@ void cache_peer_address(uint16_t handle) {
     for (uint8_t byte : address->val) empty = empty && byte == 0;
     if (empty) address = &description.peer_ota_addr;
     peer_address.store(pack_address(address->val), std::memory_order_release);
-    ESP_LOGI(TAG, "connected BMS address=%02x:%02x:%02x:%02x:%02x:%02x",
-             address->val[5], address->val[4], address->val[3],
-             address->val[2], address->val[1], address->val[0]);
+    ESP_LOGI(TAG, "connected BMS identity cached");
 }
 
-int gap_event(ble_gap_event* event, void*) {
+int gap_event(ble_gap_event* event, void* context) {
     switch (event->type) {
         case BLE_GAP_EVENT_DISC: {
+            if (!enabled || static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context)) != generation) return 0;
+            if (!target_has_address && target_has_exclusion &&
+                !std::memcmp(excluded_address, event->disc.addr.val, 6)) return 0;
             ble_hs_adv_fields fields = {};
             if (ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data)) return 0;
             const size_t prefix_length = std::strlen(target_prefix);
-            if (!fields.name || fields.name_len < prefix_length ||
+            if (target_has_address ? std::memcmp(target_address, event->disc.addr.val, 6) != 0 :
+                (!fields.name || !prefix_length || fields.name_len < prefix_length ||
                 std::search(fields.name, fields.name + fields.name_len,
                             reinterpret_cast<const uint8_t*>(target_prefix),
                             reinterpret_cast<const uint8_t*>(target_prefix) + prefix_length) ==
-                    fields.name + fields.name_len) return 0;
+                    fields.name + fields.name_len)) return 0;
             ble_gap_disc_cancel();
-            ESP_LOGI(TAG, "target advertisement found: %.*s", fields.name_len, fields.name);
-            const int result = ble_gap_connect(own_address_type, &event->disc.addr, 30000, nullptr, gap_event, nullptr);
+            ESP_LOGI(TAG, "target advertisement found");
+            phase_started_ms = now_ms();
+            const int result = ble_gap_connect(own_address_type, &event->disc.addr, 10000, nullptr, gap_event, session_context());
             if (result) start_scan();
             return 0;
         }
         case BLE_GAP_EVENT_CONNECT:
+            if (!enabled || static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context)) != generation) {
+                if (!event->connect.status) ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                return 0;
+            }
             if (event->connect.status) { start_scan(); return 0; }
             connection_handle = event->connect.conn_handle;
             cache_peer_address(connection_handle);
@@ -279,34 +354,105 @@ int gap_event(ble_gap_event* event, void*) {
             service_start = service_end = 0;
             write_handle = notify_handle = cccd_handle = kInvalidHandle;
             write_without_response = false;
-            queue_parser_reset();
-            ble_gattc_disc_all_svcs(connection_handle, service_discovered, nullptr);
+            phase_started_ms = now_ms();
+            if (ble_gattc_disc_all_svcs(connection_handle, service_discovered, session_context()))
+                recover_connection("service discovery could not start");
             return 0;
         case BLE_GAP_EVENT_DISCONNECT:
-            connected = false;
-            device_info_received = false;
+            if (event->disconnect.conn.conn_handle != connection_handle) return 0;
+            ESP_LOGW(TAG, "BLE disconnected reason=%d", event->disconnect.reason);
             connection_handle = BLE_HS_CONN_HANDLE_NONE;
             peer_address = 0;
-            queue_parser_reset();
-            start_scan();
+            recover_connection("link disconnected");
             return 0;
         case BLE_GAP_EVENT_NOTIFY_RX: {
+            if (!live_session(event->notify_rx.conn_handle, context)) return 0;
             NotificationChunk chunk = {};
+            chunk.generation = host_generation;
+            timeval tv = {};
+            gettimeofday(&tv, nullptr);
+            chunk.timestamp_us = static_cast<uint64_t>(tv.tv_sec) * 1000000ULL + tv.tv_usec;
+            bms_ble_peer_address_copy(chunk.address);
             chunk.length = std::min<size_t>(OS_MBUF_PKTLEN(event->notify_rx.om), sizeof(chunk.bytes));
             os_mbuf_copydata(event->notify_rx.om, 0, chunk.length, chunk.bytes);
-            if (xQueueSend(notification_queue, &chunk, 0) != pdTRUE)
+            if (xQueueSend(notification_queue, &chunk, 0) != pdTRUE) {
                 ESP_LOGW(TAG, "notification queue full; dropping %u bytes", chunk.length);
+                recover_connection("notification overflow");
+            }
             return 0;
         }
         default: return 0;
     }
 }
 
-void on_reset(int reason) { ESP_LOGW(TAG, "host reset: %d", reason); }
+void on_reset(int reason) {
+    ESP_LOGW(TAG, "host reset: %d", reason);
+    host_synced = false;
+    connection_handle = BLE_HS_CONN_HANDLE_NONE;
+    recover_connection("host reset");
+}
+
+void control(ble_npl_event*) {
+    if (!host_synced) return;
+    if (host_generation != generation) {
+        ble_gap_disc_cancel();
+        if (ble_gap_conn_active()) ble_gap_conn_cancel();
+        if (connection_handle != BLE_HS_CONN_HANDLE_NONE) {
+            ble_gap_terminate(connection_handle, BLE_ERR_REM_USER_CONN_TERM);
+            connection_handle = BLE_HS_CONN_HANDLE_NONE;
+        }
+        peer_address = 0;
+        host_generation = generation.load();
+        xSemaphoreTake(data_mutex, portMAX_DELAY);
+        strlcpy(target_prefix, requested_prefix, sizeof(target_prefix));
+        unsigned address[6];
+        target_has_address = std::sscanf(requested_mac, "%2x:%2x:%2x:%2x:%2x:%2x",
+            &address[5], &address[4], &address[3], &address[2], &address[1], &address[0]) == 6;
+        if (target_has_address) for (size_t i = 0; i < 6; ++i) target_address[i] = address[i];
+        target_has_exclusion = std::sscanf(requested_excluded_mac, "%2x:%2x:%2x:%2x:%2x:%2x",
+            &address[5], &address[4], &address[3], &address[2], &address[1], &address[0]) == 6;
+        if (target_has_exclusion) for (size_t i = 0; i < 6; ++i) excluded_address[i] = address[i];
+        xSemaphoreGive(data_mutex);
+        phase_started_ms = now_ms();
+        info_attempts = 0;
+        invalidate_data();
+    }
+    if (!enabled) return;
+    const uint32_t now = now_ms();
+    if (!connected) {
+        if ((connection_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_active()) &&
+            now - phase_started_ms >= 12000) recover_connection("discovery timeout");
+        else start_scan();
+        return;
+    }
+    if (!device_info_received) {
+        if (now - last_request_ms < 3000) return;
+        if (info_attempts >= 3) { recover_connection("device information timeout"); return; }
+        ++info_attempts;
+        last_request_ms = now;
+        send_request(0x97);
+        return;
+    }
+    const uint32_t last = last_status_ms.load();
+    if (now - (last ? last : phase_started_ms) >= 12000) {
+        recover_connection("status stream timeout");
+        return;
+    }
+    if (now - last_request_ms >= 2000) {
+        last_request_ms = now;
+        if (send_request(0x96) != ESP_OK) recover_connection("status request failed");
+    }
+}
+
+void watchdog_tick(ble_npl_event* event) {
+    control(event);
+    ble_npl_callout_reset(&watchdog, ble_npl_time_ms_to_ticks32(250));
+}
 
 void on_sync() {
     ble_hs_id_infer_auto(0, &own_address_type);
-    start_scan();
+    host_synced = true;
+    control(nullptr);
 }
 
 void host_task(void*) {
@@ -320,7 +466,7 @@ void cleanup_init_resources() {
         parser_task_handle = nullptr;
     }
     if (notification_queue) {
-        vQueueDelete(notification_queue);
+        vQueueDeleteWithCaps(notification_queue);
         notification_queue = nullptr;
     }
     if (data_mutex) {
@@ -332,10 +478,12 @@ void cleanup_init_resources() {
 
 esp_err_t bms_ble_init(const char* prefix) {
     if (initialized) return ESP_OK;
-    if (prefix && *prefix) strlcpy(target_prefix, prefix, sizeof(target_prefix));
+    if (prefix && *prefix) strlcpy(requested_prefix, prefix, sizeof(requested_prefix));
     data_mutex = xSemaphoreCreateMutex();
     if (!data_mutex) return ESP_ERR_NO_MEM;
-    notification_queue = xQueueCreate(kNotificationQueueDepth, sizeof(NotificationChunk));
+    // Task-to-task payload queue; preserve internal RAM for Wi-Fi and httpd.
+    notification_queue = xQueueCreateWithCaps(kNotificationQueueDepth, sizeof(NotificationChunk),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!notification_queue) {
         cleanup_init_resources();
         return ESP_ERR_NO_MEM;
@@ -356,18 +504,39 @@ esp_err_t bms_ble_init(const char* prefix) {
     ble_hs_cfg.sync_cb = on_sync;
     enabled = false;
     initialized = true;
+    ble_npl_event_init(&control_event, control, nullptr);
+    ble_npl_callout_init(&watchdog, nimble_port_get_dflt_eventq(), watchdog_tick, nullptr);
+    ble_npl_callout_reset(&watchdog, ble_npl_time_ms_to_ticks32(250));
     nimble_port_freertos_init(host_task);
     return ESP_OK;
 }
 
-void bms_ble_start() { enabled = true; start_scan(); }
+void bms_ble_set_sample_sink(BmsSampleSink sink) { sample_sink = sink; }
+
+void bms_ble_set_target(const char* name, const char* mac, const char* excluded_mac) {
+    if (!data_mutex) return;
+    xSemaphoreTake(data_mutex, portMAX_DELAY);
+    const bool changed = std::strcmp(requested_prefix, name ? name : "") ||
+                         std::strcmp(requested_mac, mac ? mac : "") ||
+                         std::strcmp(requested_excluded_mac, excluded_mac ? excluded_mac : "");
+    strlcpy(requested_prefix, name ? name : "", sizeof(requested_prefix));
+    strlcpy(requested_mac, mac ? mac : "", sizeof(requested_mac));
+    strlcpy(requested_excluded_mac, excluded_mac ? excluded_mac : "", sizeof(requested_excluded_mac));
+    if (changed) { ++generation; latest_data = {}; ++data_revision; connected = false; device_info_received = false; }
+    xSemaphoreGive(data_mutex);
+    if (initialized) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &control_event);
+}
+
+void bms_ble_start() {
+    if (!enabled.exchange(true)) ++generation;
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &control_event);
+}
 
 void bms_ble_stop() {
     enabled = false;
-    if (connection_handle != BLE_HS_CONN_HANDLE_NONE)
-        ble_gap_terminate(connection_handle, BLE_ERR_REM_USER_CONN_TERM);
-    else ble_gap_disc_cancel();
-    connected = false;
+    ++generation;
+    invalidate_data();
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &control_event);
 }
 
 bool bms_ble_connected() { return connected; }
@@ -383,10 +552,11 @@ bool bms_ble_peer_address_copy(uint8_t output[6]) {
     return true;
 }
 
-bool bms_ble_data_copy(BmsData& output) {
+bool bms_ble_data_copy(BmsData& output, uint32_t* revision) {
     if (!data_mutex) return false;
     xSemaphoreTake(data_mutex, portMAX_DELAY);
     output = latest_data;
+    if (revision) *revision = data_revision.load();
     xSemaphoreGive(data_mutex);
     return output.valid;
 }
@@ -395,7 +565,8 @@ uint32_t bms_ble_data_revision() {
     return data_revision.load(std::memory_order_relaxed);
 }
 
-esp_err_t bms_ble_request(uint8_t command) {
+namespace {
+esp_err_t send_request(uint8_t command) {
     if (!connected || write_handle == kInvalidHandle) return ESP_ERR_INVALID_STATE;
     uint8_t request[20];
     const size_t length = jk_build_request(request, sizeof(request), command);
@@ -403,4 +574,5 @@ esp_err_t bms_ble_request(uint8_t command) {
         ? ble_gattc_write_no_rsp_flat(connection_handle, write_handle, request, length)
         : ble_gattc_write_flat(connection_handle, write_handle, request, length, nullptr, nullptr);
     return result ? ESP_FAIL : ESP_OK;
+}
 }

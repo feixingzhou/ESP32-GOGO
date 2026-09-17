@@ -8,7 +8,7 @@
     {
       "name": "esp32s3-16m",
       "displayName": "ESP32-S3 - 16MB (Default)",
-      "description": "Default: 3.5 MB application, 512 KB BMS history and 11.875 MB LittleFS",
+      "description": "Default: 4 MiB application, 6 MiB BMS history and 5.875 MiB LittleFS",
       "generator": "Ninja",
       "binaryDir": "build-16m",
       "cacheVariables": {
@@ -35,7 +35,7 @@
     {
       "name": "esp32s3-8m",
       "displayName": "ESP32-S3 · 8MB",
-      "description": "3.5 MB application, 512 KB BMS history and 3.875 MB LittleFS",
+      "description": "2.5 MiB application, 2 MiB BMS history and 3.375 MiB LittleFS",
       "generator": "Ninja",
       "binaryDir": "build-8m",
       "cacheVariables": {

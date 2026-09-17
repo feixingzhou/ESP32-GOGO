@@ -4,6 +4,7 @@
 #include <cinttypes>
 
 #include "display.h"
+#include "board_config.h"
 #include "driver/gpio.h"
 #include "esp_camera.h"
 #include "esp_check.h"
@@ -21,23 +22,6 @@ constexpr const char* TAG = "camera";
 
 // Parallel DVP camera wiring used by the installed camera module. These pins
 // are deliberately kept separate from the LCD, GPS and button mappings.
-constexpr int kPinPwdn = -1;
-constexpr int kPinReset = -1;
-constexpr int kPinVsync = 6;
-constexpr int kPinHref = 7;
-constexpr int kPinPclk = 13;
-constexpr int kPinXclk = 15;
-constexpr int kPinSiod = 4;
-constexpr int kPinSioc = 5;
-constexpr int kPinD0 = 11;
-constexpr int kPinD1 = 9;
-constexpr int kPinD2 = 8;
-constexpr int kPinD3 = 10;
-constexpr int kPinD4 = 12;
-constexpr int kPinD5 = 18;
-constexpr int kPinD6 = 17;
-constexpr int kPinD7 = 16;
-constexpr gpio_num_t kCameraPowerPin = GPIO_NUM_3;
 constexpr size_t kSensorPreviewWidth = 320;
 constexpr size_t kSensorPreviewHeight = 240;
 constexpr size_t kPortraitPreviewWidth = 240;
@@ -86,14 +70,14 @@ framesize_t configured_frame_size(const Settings& settings) {
 
 esp_err_t set_camera_power(bool enabled) {
     const gpio_config_t config = {
-        .pin_bit_mask = 1ULL << kCameraPowerPin,
+        .pin_bit_mask = 1ULL << BOARD_CAMERA_POWER,
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&config), TAG, "configure power");
-    return gpio_set_level(kCameraPowerPin, enabled ? 1 : 0);
+    return gpio_set_level(BOARD_CAMERA_POWER, enabled ? 1 : 0);
 }
 
 esp_err_t initialize_sensor(const Settings& settings) {
@@ -103,22 +87,22 @@ esp_err_t initialize_sensor(const Settings& settings) {
     camera_config_t config = {};
     config.ledc_channel = LEDC_CHANNEL_1;
     config.ledc_timer = LEDC_TIMER_1;
-    config.pin_d0 = kPinD0;
-    config.pin_d1 = kPinD1;
-    config.pin_d2 = kPinD2;
-    config.pin_d3 = kPinD3;
-    config.pin_d4 = kPinD4;
-    config.pin_d5 = kPinD5;
-    config.pin_d6 = kPinD6;
-    config.pin_d7 = kPinD7;
-    config.pin_xclk = kPinXclk;
-    config.pin_pclk = kPinPclk;
-    config.pin_vsync = kPinVsync;
-    config.pin_href = kPinHref;
-    config.pin_sccb_sda = kPinSiod;
-    config.pin_sccb_scl = kPinSioc;
-    config.pin_pwdn = kPinPwdn;
-    config.pin_reset = kPinReset;
+    config.pin_d0 = BOARD_CAMERA_D0;
+    config.pin_d1 = BOARD_CAMERA_D1;
+    config.pin_d2 = BOARD_CAMERA_D2;
+    config.pin_d3 = BOARD_CAMERA_D3;
+    config.pin_d4 = BOARD_CAMERA_D4;
+    config.pin_d5 = BOARD_CAMERA_D5;
+    config.pin_d6 = BOARD_CAMERA_D6;
+    config.pin_d7 = BOARD_CAMERA_D7;
+    config.pin_xclk = BOARD_CAMERA_XCLK;
+    config.pin_pclk = BOARD_CAMERA_PCLK;
+    config.pin_vsync = BOARD_CAMERA_VSYNC;
+    config.pin_href = BOARD_CAMERA_HREF;
+    config.pin_sccb_sda = BOARD_CAMERA_SIOD;
+    config.pin_sccb_scl = BOARD_CAMERA_SIOC;
+    config.pin_pwdn = BOARD_CAMERA_PWDN;
+    config.pin_reset = BOARD_CAMERA_RESET;
     // OV5640's normal ESP32-S3 operating point. At 5 MHz the sensor produced
     // only a 2.5 MHz PCLK and frequently ended frames without a visible JPEG
     // EOI before the driver's four-second timeout.

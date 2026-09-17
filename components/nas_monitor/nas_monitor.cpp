@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
+#include <cmath>
+#include <limits>
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
@@ -12,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -31,6 +34,19 @@ Settings settings;
 NasState state;
 std::atomic_bool active;
 std::atomic_uint32_t revision;
+std::atomic_uint32_t settings_generation{1};
+uint32_t client_generation;
+uint32_t last_sample_ms;
+std::atomic_bool event_overflow;
+struct NasEvent {
+    int32_t id;
+    uint32_t generation;
+    int data_len, payload_len, payload_offset;
+    uint8_t op_code;
+    bool fin;
+    char bytes[kMaxSampleBytes];
+};
+QueueHandle_t event_queue;
 
 char sample_buffer[kMaxSampleBytes];
 size_t sample_received;
@@ -75,29 +91,38 @@ void publish(const NasState& next) {
 }
 
 void parse_sample(const char* payload, size_t length) {
-    NasState next = nas_monitor_state_copy();
+    NasState next;
+    next.connected = true;
+    next.configured = true;
     cJSON* root = cJSON_ParseWithLength(payload, length);
-    if (!root) {
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
         ESP_LOGW(TAG, "invalid sample JSON (%u bytes)",
                  static_cast<unsigned>(length));
         return;
     }
     const auto number = [root](const char* key, float& output) {
         cJSON* value = cJSON_GetObjectItemCaseSensitive(root, key);
-        if (!cJSON_IsNumber(value)) return false;
+        if (!cJSON_IsNumber(value) || !std::isfinite(value->valuedouble) ||
+            std::fabs(value->valuedouble) > std::numeric_limits<float>::max()) return false;
         output = static_cast<float>(value->valuedouble);
         return true;
     };
     const auto unsigned_number = [root](const char* key, auto& output) {
         cJSON* value = cJSON_GetObjectItemCaseSensitive(root, key);
-        if (!cJSON_IsNumber(value) || value->valuedouble < 0) return false;
+        using Value = std::remove_reference_t<decltype(output)>;
+        if (!cJSON_IsNumber(value) || !std::isfinite(value->valuedouble) || value->valuedouble < 0 ||
+            value->valuedouble >= std::ldexp(1.0, std::numeric_limits<Value>::digits)) return false;
         output = static_cast<std::remove_reference_t<decltype(output)>>(
             value->valuedouble);
         return true;
     };
 
-    number("cpu", next.cpu_percent);
-    number("mem", next.memory_percent);
+    if (!number("cpu", next.cpu_percent) || !number("mem", next.memory_percent) ||
+        next.cpu_percent < 0 || next.cpu_percent > 100 || next.memory_percent < 0 || next.memory_percent > 100) {
+        cJSON_Delete(root);
+        return;
+    }
     number("cpu_temp", next.cpu_temperature_c);
     if (!unsigned_number("cpu_mhz", next.cpu_frequency_mhz)) {
         unsigned_number("cpu_freq_mhz", next.cpu_frequency_mhz);
@@ -111,8 +136,10 @@ void parse_sample(const char* payload, size_t length) {
     cJSON* lan = cJSON_GetObjectItemCaseSensitive(root, "lan1");
     cJSON* rx = lan ? cJSON_GetObjectItemCaseSensitive(lan, "rx_bps") : nullptr;
     cJSON* tx = lan ? cJSON_GetObjectItemCaseSensitive(lan, "tx_bps") : nullptr;
-    if (cJSON_IsNumber(rx)) next.lan_rx_bps = static_cast<uint32_t>(rx->valuedouble);
-    if (cJSON_IsNumber(tx)) next.lan_tx_bps = static_cast<uint32_t>(tx->valuedouble);
+    if (cJSON_IsNumber(rx) && std::isfinite(rx->valuedouble) && rx->valuedouble >= 0 && rx->valuedouble < 4294967296.0)
+        next.lan_rx_bps = static_cast<uint32_t>(rx->valuedouble);
+    if (cJSON_IsNumber(tx) && std::isfinite(tx->valuedouble) && tx->valuedouble >= 0 && tx->valuedouble < 4294967296.0)
+        next.lan_tx_bps = static_cast<uint32_t>(tx->valuedouble);
 
     cJSON* disks = cJSON_GetObjectItemCaseSensitive(root, "disks");
     if (cJSON_IsArray(disks)) {
@@ -123,13 +150,14 @@ void parse_sample(const char* payload, size_t length) {
             cJSON* online = cJSON_GetObjectItemCaseSensitive(disk, "online");
             cJSON* name = cJSON_GetObjectItemCaseSensitive(disk, "name");
             next.disk_online[index] = cJSON_IsTrue(online);
-            if (cJSON_IsNumber(used)) {
+            if (cJSON_IsNumber(used) && std::isfinite(used->valuedouble) && used->valuedouble >= 0 && used->valuedouble <= 100) {
                 next.disk_used_percent[index] =
                     static_cast<float>(used->valuedouble);
             }
             const auto disk_number = [disk](const char* key, uint64_t& output) {
                 cJSON* value = cJSON_GetObjectItemCaseSensitive(disk, key);
-                if (!cJSON_IsNumber(value) || value->valuedouble < 0) return false;
+                if (!cJSON_IsNumber(value) || !std::isfinite(value->valuedouble) || value->valuedouble < 0 ||
+                    value->valuedouble >= std::ldexp(1.0, 64)) return false;
                 output = static_cast<uint64_t>(value->valuedouble);
                 return true;
             };
@@ -148,14 +176,18 @@ void parse_sample(const char* payload, size_t length) {
     next.valid = true;
     cJSON_Delete(root);
     publish(next);
+    last_sample_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
-void event(void*, esp_event_base_t, int32_t id, void* raw) {
+void consume_event(const NasEvent& queued) {
+    const int32_t id = queued.id;
     NasState next = nas_monitor_state_copy();
     if (id == WEBSOCKET_EVENT_CONNECTED) {
         sample_received = 0;
         sample_open = false;
         next.connected = true;
+        next.valid = false;
+        last_sample_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
         publish(next);
         return;
     }
@@ -163,12 +195,15 @@ void event(void*, esp_event_base_t, int32_t id, void* raw) {
         sample_received = 0;
         sample_open = false;
         next.connected = false;
+        next.valid = false;
         publish(next);
         return;
     }
-    if (id != WEBSOCKET_EVENT_DATA || !raw) return;
-    auto* data = static_cast<esp_websocket_event_data_t*>(raw);
-    if (!data->data_ptr || data->data_len <= 0 || data->payload_len <= 0 ||
+    if (id != WEBSOCKET_EVENT_DATA) return;
+    const auto* data = &queued;
+    // Control frames may be interleaved with a fragmented text message.
+    if (data->op_code != 0 && data->op_code != 1) return;
+    if (data->data_len < 0 || data->payload_len < 0 ||
         data->payload_len > static_cast<int>(kMaxSampleBytes) ||
         data->payload_offset < 0) {
         sample_received = 0;
@@ -179,17 +214,18 @@ void event(void*, esp_event_base_t, int32_t id, void* raw) {
     // the current message open until its FIN frame arrives; otherwise a
     // 512 B first frame and its small continuation would be parsed as two
     // JSON texts.
-    if (!sample_open) {
+    if (data->op_code == 1 && data->payload_offset == 0) {
         sample_received = 0;
         sample_open = true;
     }
+    if (!sample_open) return;
     if (sample_received + static_cast<size_t>(data->data_len) > kMaxSampleBytes) {
         ESP_LOGW(TAG, "sample too large");
         sample_received = 0;
         sample_open = false;
         return;
     }
-    std::memcpy(sample_buffer + sample_received, data->data_ptr, data->data_len);
+    std::memcpy(sample_buffer + sample_received, data->bytes, data->data_len);
     sample_received += data->data_len;
     const bool end_of_frame =
         static_cast<size_t>(data->payload_offset) + data->data_len >=
@@ -200,11 +236,35 @@ void event(void*, esp_event_base_t, int32_t id, void* raw) {
     sample_open = false;
 }
 
+void event(void* context, esp_event_base_t, int32_t id, void* raw) {
+    if (id != WEBSOCKET_EVENT_CONNECTED && id != WEBSOCKET_EVENT_DISCONNECTED && id != WEBSOCKET_EVENT_DATA) return;
+    NasEvent queued = {};
+    queued.id = id;
+    queued.generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
+    if (id == WEBSOCKET_EVENT_DATA) {
+        const auto* data = static_cast<const esp_websocket_event_data_t*>(raw);
+        if (!data || (data->op_code != 0 && data->op_code != 1)) return;
+        if (data->data_len < 0 || data->data_len > static_cast<int>(kMaxSampleBytes) ||
+            (data->data_len && !data->data_ptr)) { event_overflow = true; return; }
+        queued.data_len = data->data_len;
+        queued.payload_len = data->payload_len;
+        queued.payload_offset = data->payload_offset;
+        queued.op_code = data->op_code;
+        queued.fin = data->fin;
+        if (queued.data_len) std::memcpy(queued.bytes, data->data_ptr, queued.data_len);
+    }
+    if (xQueueSend(event_queue, &queued, 0) != pdTRUE) event_overflow = true;
+    if (task_handle) xTaskNotifyGive(task_handle);
+}
+
 void drop() {
     if (!client) return;
     esp_websocket_client_stop(client);
     esp_websocket_client_destroy(client);
     client = nullptr;
+    xQueueReset(event_queue);
+    sample_received = 0;
+    sample_open = false;
 }
 
 void worker(void*) {
@@ -213,21 +273,33 @@ void worker(void*) {
         Settings current;
         xSemaphoreTake(mutex, portMAX_DELAY);
         current = settings;
+        const uint32_t wanted_generation = settings_generation.load();
         xSemaphoreGive(mutex);
+
+        if (client && (client_generation != wanted_generation || event_overflow.exchange(false))) {
+            drop();
+            NasState next = {};
+            next.configured = configured(current);
+            publish(next);
+        }
 
         const bool wanted = active && configured(current) &&
                             network_sta_connected() && network_sta_dns_ready();
         if (!wanted) {
             drop();
             NasState next = nas_monitor_state_copy();
-            next.connected = false;
-            next.configured = configured(current);
-            publish(next);
+            if (next.connected || next.valid || next.configured != configured(current)) {
+                next.connected = false;
+                next.valid = false;
+                next.configured = configured(current);
+                publish(next);
+            }
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kIdlePollMs));
             continue;
         }
 
         if (!client) {
+            client_generation = wanted_generation;
             char uri[224];
             normalize_uri(current.nas_url, uri);
             esp_websocket_client_config_t config = {};
@@ -238,15 +310,31 @@ void worker(void*) {
             config.ping_interval_sec = 60;
             config.network_timeout_ms = 12000;
             config.reconnect_timeout_ms = 10000;
+            config.task_stack = 8192;
             client = esp_websocket_client_init(&config);
             if (client) {
                 esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY,
-                                              event, nullptr);
-                esp_websocket_client_start(client);
+                                              event, reinterpret_cast<void*>(static_cast<uintptr_t>(client_generation)));
+                if (esp_websocket_client_start(client) != ESP_OK) drop();
             }
         }
 
+        NasEvent queued;
+        while (xQueueReceive(event_queue, &queued, 0) == pdTRUE) {
+            if (active && queued.generation == settings_generation.load()) consume_event(queued);
+        }
+
         const uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+        NasState current_state = nas_monitor_state_copy();
+        if (current_state.connected && now_ms - last_sample_ms >= 5000 && current_state.valid) {
+            current_state.valid = false;
+            publish(current_state);
+        }
+        if (current_state.connected && now_ms - last_sample_ms >= 12000) {
+            drop();
+            current_state.connected = current_state.valid = false;
+            publish(current_state);
+        }
         if (client && esp_websocket_client_is_connected(client) &&
             now_ms - last_heartbeat_ms >= kHeartbeatIntervalMs) {
             static constexpr char kHeartbeat[] = "{\"type\":\"heartbeat\"}";
@@ -263,24 +351,39 @@ void worker(void*) {
 esp_err_t nas_monitor_init(const Settings& initial) {
     mutex = xSemaphoreCreateMutex();
     if (!mutex) return ESP_ERR_NO_MEM;
+    // Four 2 KiB messages must not consume the internal heap needed by SoftAP.
+    // This queue is used by tasks, never by an ISR or while Flash cache is off.
+    event_queue = xQueueCreateWithCaps(4, sizeof(NasEvent), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!event_queue) {
+        vSemaphoreDelete(mutex);
+        mutex = nullptr;
+        return ESP_ERR_NO_MEM;
+    }
     settings = initial;
     state.configured = configured(settings);
-    return xTaskCreateWithCaps(worker, "nas", 6144, nullptr, 4, &task_handle,
-                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS
-               ? ESP_OK
-               : ESP_ERR_NO_MEM;
+    if (xTaskCreateWithCaps(worker, "nas", 10240, nullptr, 4, &task_handle,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        vQueueDeleteWithCaps(event_queue);
+        event_queue = nullptr;
+        vSemaphoreDelete(mutex);
+        mutex = nullptr;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
 void nas_monitor_set_settings(const Settings& value) {
     xSemaphoreTake(mutex, portMAX_DELAY);
+    const bool changed = std::strcmp(settings.nas_url, value.nas_url) ||
+        std::strcmp(settings.nas_username, value.nas_username) || std::strcmp(settings.nas_password, value.nas_password);
     settings = value;
+    if (changed) ++settings_generation;
     xSemaphoreGive(mutex);
-    if (task_handle) xTaskNotifyGive(task_handle);
+    if (changed && task_handle) xTaskNotifyGive(task_handle);
 }
 
 void nas_monitor_set_active(bool value) {
-    active = value;
-    if (task_handle) xTaskNotifyGive(task_handle);
+    if (active.exchange(value) != value && task_handle) xTaskNotifyGive(task_handle);
 }
 
 NasState nas_monitor_state_copy() {
