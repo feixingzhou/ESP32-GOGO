@@ -20,9 +20,11 @@ esp_err_t bms_history_init(const Settings& settings);
 void bms_history_set_settings(const Settings& settings);
 
 // Called once for every newly parsed JK status frame while the instrument app
-// is active. The function only queues a compact record; flash I/O is performed
-// by the component worker task.
-bool bms_history_record(const BmsData& data, const uint8_t address[6], uint64_t timestamp_us);
+// is active. Core fields are recorded for every frame; per-cell voltages are
+// recorded at most once per 3 seconds per BMS, using reception monotonic time.
+// This only queues data; flash I/O and cadence decisions run on the worker.
+bool bms_history_record(const BmsData& data, const uint8_t address[6],
+                        uint64_t timestamp_us, uint64_t received_monotonic_us);
 
 // Upload windows are owned by pages that have requested STA connectivity.
 // No upload is attempted while the BMS instrument is active.

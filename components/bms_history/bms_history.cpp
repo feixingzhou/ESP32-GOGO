@@ -40,13 +40,15 @@ constexpr const char* kUploadCursorKey = "uplSeq2";
 #endif
 constexpr uint32_t kSectorBytes = 4096;
 constexpr uint32_t kSectorMagic = 0x474F4732;  // GOG2: microsecond records
+constexpr uint32_t kMixedSectorMagic = 0x474F4733; // GOG3: core + cell-voltage records
+constexpr uint8_t kCellRecordFlag = 0x80;
+constexpr uint64_t kCellRecordIntervalUs = 3000000ULL;
 constexpr uint32_t kLegacySectorMagic = 0x474F4748;
 constexpr uint32_t kLegacyPartitionAddress = 0x390000;
 constexpr uint32_t kLegacyPartitionBytes = 512 * 1024;
 constexpr uint32_t kEarliestValidEpoch = 1704067200;  // 2024-01-01 UTC
-// A completed line-protocol record is normally 120–160 bytes.  Sending 256
-// records at once keeps the payload below 48 KiB while avoiding three out of
-// four TCP/TLS handshakes during backlog recovery.
+// Limit both storage slots and serialized bytes. Voltage groups are larger
+// than core points, so uploads stop at a complete point within the byte budget.
 constexpr size_t kUploadBatchRecords = 256;
 constexpr size_t kUploadBodyBytes = 48 * 1024;
 // PSRAM is available on the production board.  If it is temporarily
@@ -86,10 +88,29 @@ struct HistoryRecord {
     uint8_t flags;
     uint16_t crc;
 };
+// A voltage group uses the same 24-byte slots as existing history. The head
+// is committed last, so interrupted groups never appear as complete samples.
+struct CellRecordHead {
+    uint64_t timestamp;
+    uint16_t voltage_mv[6];
+    uint8_t count;
+    uint8_t flags; // kCellRecordFlag | BMS identity slot
+    uint16_t crc;
+};
+struct CellRecordTail {
+    uint16_t voltage_mv[10];
+    uint8_t first_cell;
+    uint8_t flags; // zero: cannot be mistaken for a core or head record
+    uint16_t crc;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(SectorHeader) == 16);
 static_assert(sizeof(HistoryRecord) == 24);
+static_assert(sizeof(CellRecordHead) == sizeof(HistoryRecord));
+static_assert(sizeof(CellRecordTail) == sizeof(HistoryRecord));
+static_assert(offsetof(CellRecordHead, flags) == offsetof(HistoryRecord, flags));
+static_assert(offsetof(CellRecordTail, flags) == offsetof(HistoryRecord, flags));
 constexpr uint32_t kRecordsPerSector =
     (kSectorBytes - sizeof(SectorHeader)) / sizeof(HistoryRecord);
 constexpr uint32_t kSectorCount = kPartitionBytes / kSectorBytes;
@@ -119,8 +140,15 @@ BmsIdentityRegistry bms_identities = {};
 struct PendingRecord {
     HistoryRecord record;
     uint8_t address[6];
+    uint8_t cell_count;
+    uint16_t cell_voltage_mv[APP_MAX_CELLS];
+    uint64_t received_monotonic_us;
 };
 uint64_t last_record_timestamp;
+// Only the history worker accesses these. Independent cadence for each BMS;
+// wall-clock corrections and queue-drain timing cannot change the interval.
+uint64_t last_cell_record_us[kFirstBmsDeviceSlot + kBmsIdentityCount] = {};
+bool have_cell_record[kFirstBmsDeviceSlot + kBmsIdentityCount] = {};
 
 std::atomic_uint32_t next_sequence;
 std::atomic_uint32_t oldest_sequence;
@@ -151,7 +179,8 @@ bool identity_registry_is_valid(const BmsIdentityRegistry& registry) {
     if (registry.count > kBmsIdentityCount) return false;
     for (uint8_t index = 0; index < registry.count; ++index) {
         const BmsIdentity& identity = registry.identities[index];
-        if (identity.slot < kFirstBmsDeviceSlot) return false;
+        if (identity.slot < kFirstBmsDeviceSlot ||
+            identity.slot >= kFirstBmsDeviceSlot + kBmsIdentityCount) return false;
         for (uint8_t other = 0; other < index; ++other) {
             if (identity.slot == registry.identities[other].slot) return false;
         }
@@ -224,15 +253,28 @@ const char* influx_device_tag(uint8_t slot, char (&tag)[24]) {
 }
 
 bool valid_header(const SectorHeader& header, uint32_t sector_index) {
-    return header.magic == kSectorMagic &&
+    return (header.magic == kSectorMagic || header.magic == kMixedSectorMagic) &&
            header.generation % kSectorCount == sector_index &&
            header.crc == crc16(&header, offsetof(SectorHeader, crc));
 }
 
 bool valid_record(const HistoryRecord& record) {
     return record.timestamp >= static_cast<uint64_t>(kEarliestValidEpoch) * 1000000ULL && record.soc <= 100 &&
-           record.flags != 0 &&
+           record.flags != 0 && !(record.flags & kCellRecordFlag) &&
            record.crc == crc16(&record, offsetof(HistoryRecord, crc));
+}
+
+bool valid_cell_head(const CellRecordHead& record) {
+    const uint8_t slot = record.flags & ~kCellRecordFlag;
+    return (record.flags & kCellRecordFlag) && slot >= kFirstBmsDeviceSlot &&
+           slot < kFirstBmsDeviceSlot + kBmsIdentityCount && record.count &&
+           record.count <= APP_MAX_CELLS &&
+           record.timestamp >= static_cast<uint64_t>(kEarliestValidEpoch) * 1000000ULL &&
+           record.crc == crc16(&record, offsetof(CellRecordHead, crc));
+}
+
+uint32_t cell_record_slots(uint8_t count) {
+    return 1 + (count > 6 ? (count - 6 + 9) / 10 : 0);
 }
 
 bool erased_record(const HistoryRecord& record) {
@@ -297,11 +339,14 @@ esp_err_t scan_partition() {
             TAG, "read latest record");
         if (erased_record(record)) continue;
         consumed_count = index + 1;
-        if (!valid_record(record)) {
+        CellRecordHead head;
+        std::memcpy(&head, &record, sizeof(head));
+        if (!valid_record(record) && !valid_cell_head(head) && record.flags != 0) {
             ESP_LOGW(TAG, "skipping interrupted/corrupt record at sequence %" PRIu32,
                      sequence);
         }
-        else last_record_timestamp = std::max(last_record_timestamp, record.timestamp);
+        else if (valid_record(record) || valid_cell_head(head))
+            last_record_timestamp = std::max(last_record_timestamp, record.timestamp);
     }
     next_sequence = maximum_generation * kRecordsPerSector + consumed_count;
     oldest_sequence = minimum_generation * kRecordsPerSector;
@@ -333,7 +378,7 @@ esp_err_t prepare_sector(uint32_t generation) {
                                   kSectorBytes),
         TAG, "erase history sector");
     SectorHeader header = {};
-    header.magic = kSectorMagic;
+    header.magic = kMixedSectorMagic;
     header.generation = generation;
     std::memset(header.reserved, 0xFF, sizeof(header.reserved));
     header.crc = crc16(&header, offsetof(SectorHeader, crc));
@@ -350,13 +395,33 @@ esp_err_t prepare_sector(uint32_t generation) {
     return ESP_OK;
 }
 
-esp_err_t append_record(HistoryRecord& record) {
-    const uint32_t sequence = next_sequence.load();
-    const uint32_t index = sequence % kRecordsPerSector;
+esp_err_t prepare_record_space(uint32_t slots) {
+    uint32_t sequence = next_sequence.load();
+    uint32_t index = sequence % kRecordsPerSector;
+    if (index) {
+        SectorHeader header = {};
+        ESP_RETURN_ON_ERROR(esp_partition_read(partition, sector_offset((sequence / kRecordsPerSector) % kSectorCount),
+                                              &header, sizeof(header)), TAG, "read active sector");
+        if (!valid_header(header, (sequence / kRecordsPerSector) % kSectorCount) ||
+            header.generation != sequence / kRecordsPerSector) return ESP_ERR_INVALID_STATE;
+        // Preserve the old sector and its cursor; start mixed records in a new
+        // sector. Unused slots are padding, not lost samples.
+        if (header.magic == kSectorMagic || index + slots > kRecordsPerSector) {
+            sequence += kRecordsPerSector - index;
+            next_sequence = sequence;
+            index = 0;
+        }
+    }
     if (index == 0) {
         ESP_RETURN_ON_ERROR(prepare_sector(sequence / kRecordsPerSector), TAG,
                             "prepare history sector");
     }
+    return ESP_OK;
+}
+
+esp_err_t append_record(HistoryRecord& record) {
+    ESP_RETURN_ON_ERROR(prepare_record_space(1), TAG, "prepare core record");
+    const uint32_t sequence = next_sequence.load();
     record.timestamp = std::max(record.timestamp, last_record_timestamp + 1);
     record.crc = crc16(&record, offsetof(HistoryRecord, crc));
     const esp_err_t result = esp_partition_write(partition, record_offset(sequence),
@@ -368,18 +433,75 @@ esp_err_t append_record(HistoryRecord& record) {
     return ESP_OK;
 }
 
-bool read_record(uint32_t sequence, HistoryRecord& record) {
+bool read_slot(uint32_t sequence, void* record, bool require_mixed = false, esp_err_t* read_error = nullptr) {
     const uint32_t generation = sequence / kRecordsPerSector;
     const uint32_t sector = generation % kSectorCount;
     SectorHeader header = {};
-    if (esp_partition_read(partition, sector_offset(sector), &header,
-                           sizeof(header)) != ESP_OK ||
-        !valid_header(header, sector) || header.generation != generation) {
+    esp_err_t result = esp_partition_read(partition, sector_offset(sector), &header, sizeof(header));
+    if (read_error) *read_error = result;
+    if (result != ESP_OK || !valid_header(header, sector) || header.generation != generation ||
+        (require_mixed && header.magic != kMixedSectorMagic)) {
         return false;
     }
-    return esp_partition_read(partition, record_offset(sequence), &record,
-                              sizeof(record)) == ESP_OK &&
-           valid_record(record);
+    result = esp_partition_read(partition, record_offset(sequence), record, sizeof(HistoryRecord));
+    if (read_error) *read_error = result;
+    return result == ESP_OK;
+}
+
+bool read_record(uint32_t sequence, HistoryRecord& record) {
+    return read_slot(sequence, &record) && valid_record(record);
+}
+
+esp_err_t append_cell_record(const PendingRecord& pending) {
+    const uint32_t slots = cell_record_slots(pending.cell_count);
+    ESP_RETURN_ON_ERROR(prepare_record_space(slots), TAG, "prepare voltage group");
+    const uint32_t sequence = next_sequence.load();
+    next_sequence = sequence + slots; // Reserve even if a NOR write fails.
+    for (uint32_t part = 1; part < slots; ++part) {
+        CellRecordTail tail = {};
+        tail.first_cell = 6 + (part - 1) * 10;
+        const size_t count = std::min<size_t>(10, pending.cell_count - tail.first_cell);
+        std::memcpy(tail.voltage_mv, pending.cell_voltage_mv + tail.first_cell, count * sizeof(uint16_t));
+        tail.crc = crc16(&tail, offsetof(CellRecordTail, crc));
+        ESP_RETURN_ON_ERROR(esp_partition_write(partition, record_offset(sequence + part), &tail, sizeof(tail)),
+                            TAG, "append voltage tail");
+    }
+    CellRecordHead head = {};
+    head.timestamp = pending.record.timestamp;
+    head.count = pending.cell_count;
+    head.flags = pending.record.flags | kCellRecordFlag;
+    std::memcpy(head.voltage_mv, pending.cell_voltage_mv, std::min<size_t>(6, head.count) * sizeof(uint16_t));
+    head.crc = crc16(&head, offsetof(CellRecordHead, crc));
+    return esp_partition_write(partition, record_offset(sequence), &head, sizeof(head));
+}
+
+bool read_cell_record(uint32_t sequence, CellRecordHead& head, uint16_t (&voltage_mv)[APP_MAX_CELLS],
+                      esp_err_t* read_error = nullptr) {
+    if (!read_slot(sequence, &head, true, read_error) || !valid_cell_head(head)) return false;
+    const uint32_t slots = cell_record_slots(head.count);
+    if (sequence % kRecordsPerSector + slots > kRecordsPerSector || sequence + slots > next_sequence.load()) return false;
+    std::copy_n(head.voltage_mv, std::min<size_t>(6, head.count), voltage_mv);
+    for (uint32_t part = 1; part < slots; ++part) {
+        CellRecordTail tail = {};
+        if (!read_slot(sequence + part, &tail, true, read_error) || tail.flags != 0 ||
+            tail.first_cell != 6 + (part - 1) * 10 ||
+            tail.crc != crc16(&tail, offsetof(CellRecordTail, crc))) return false;
+        std::copy_n(tail.voltage_mv, std::min<size_t>(10, head.count - tail.first_cell), voltage_mv + tail.first_cell);
+    }
+    return true;
+}
+
+esp_err_t append_pending_record(PendingRecord& pending) {
+    const uint8_t slot = bms_slot_for_peer(pending.address);
+    if (!slot) return ESP_ERR_INVALID_STATE;
+    pending.record.flags = slot;
+    ESP_RETURN_ON_ERROR(append_record(pending.record), TAG, "append core record");
+    if (!pending.cell_count || (have_cell_record[slot] &&
+        pending.received_monotonic_us - last_cell_record_us[slot] < kCellRecordIntervalUs)) return ESP_OK;
+    ESP_RETURN_ON_ERROR(append_cell_record(pending), TAG, "append voltage group");
+    last_cell_record_us[slot] = pending.received_monotonic_us;
+    have_cell_record[slot] = true;
+    return ESP_OK;
 }
 
 bool upload_is_configured(const Settings& settings) {
@@ -487,26 +609,53 @@ bool upload_batch() {
     }
     if (!body) return false;
 
-    const uint32_t batch_end = std::min<uint32_t>(
+    const uint32_t batch_limit = std::min<uint32_t>(
         end, cursor + static_cast<uint32_t>(batch_records));
+    uint32_t batch_end = cursor;
     size_t used = 0;
     uint32_t corrupt = 0;
-    for (uint32_t sequence = cursor; sequence < batch_end; ++sequence) {
+    while (batch_end < batch_limit) {
+        const uint32_t sequence = batch_end;
         HistoryRecord record = {};
-        if (!read_record(sequence, record)) {
+        esp_err_t read_error = ESP_OK;
+        if (!read_slot(sequence, &record, false, &read_error)) {
+            if (read_error != ESP_OK) {
+                heap_caps_free(body);
+                last_http_status = -1;
+                return false; // A transient Flash read error must not acknowledge data.
+            }
             ++corrupt;
+            ++batch_end;
             continue;
         }
+        if (erased_record(record)) { ++batch_end; continue; }
+        CellRecordHead cells = {};
+        uint16_t cell_voltage_mv[APP_MAX_CELLS] = {};
+        const bool core = valid_record(record);
+        if (!core && !read_cell_record(sequence, cells, cell_voltage_mv, &read_error)) {
+            if (read_error != ESP_OK) {
+                heap_caps_free(body);
+                last_http_status = -1;
+                return false;
+            }
+            ++corrupt;
+            ++batch_end;
+            continue;
+        }
+        const uint32_t slots = core ? 1 : cell_record_slots(cells.count);
         char bms_tag[24] = {};
-        const char* identity = influx_device_tag(record.flags, bms_tag);
+        const char* identity = influx_device_tag(core ? record.flags : cells.flags & ~kCellRecordFlag, bms_tag);
         if (!identity) {
             heap_caps_free(body);
             last_http_status = -1;
             ESP_LOGE(TAG, "history identity unavailable; keeping pending records");
             return false;
         }
-        const int written = std::snprintf(
-            body + used, body_bytes - used,
+        char line[768];
+        int written;
+        if (core) {
+            written = std::snprintf(
+            line, sizeof(line),
             "gogo_bms,device=%s voltage_v=%.2f,power_w=%di,soc_percent=%ui,"
             "battery_temp_1_c=%.1f,battery_temp_2_c=%.1f,mos_temp_c=%.1f,"
             "cell_diff_mv=%ui %" PRIu64 "\n",
@@ -517,12 +666,31 @@ bool upload_batch() {
             record.battery_temp_2_deci_c / 10.0f,
             record.mos_temp_deci_c / 10.0f,
             static_cast<unsigned>(record.cell_diff_mv), record.timestamp);
-        if (written <= 0 || static_cast<size_t>(written) >=
-                                body_bytes - used) {
+        } else {
+            written = std::snprintf(line, sizeof(line), "gogo_bms_cells,device=%s cell_count=%ui", identity, cells.count);
+            for (uint8_t cell = 0; cell < cells.count && written > 0 && static_cast<size_t>(written) < sizeof(line); ++cell) {
+                // Unknown/non-finite inputs are absent, while a real zero stays zero.
+                if (cell_voltage_mv[cell] == UINT16_MAX) continue;
+                const int added = std::snprintf(line + written, sizeof(line) - written,
+                    ",cell_%02u_v=%.3f", cell + 1, cell_voltage_mv[cell] / 1000.0);
+                written = added > 0 ? written + added : -1;
+            }
+            if (written > 0 && static_cast<size_t>(written) < sizeof(line)) {
+                const int added = std::snprintf(line + written, sizeof(line) - written, " %" PRIu64 "\n", cells.timestamp);
+                written = added > 0 ? written + added : -1;
+            }
+        }
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(line)) {
             heap_caps_free(body);
+            last_http_status = -1;
             return false;
         }
+        // Stop at a complete point when the byte budget is reached. Never
+        // acknowledge unformatted records, or split a voltage group at a batch boundary.
+        if (used + static_cast<size_t>(written) >= body_bytes) break;
+        std::memcpy(body + used, line, written);
         used += static_cast<size_t>(written);
+        batch_end += slots;
     }
 
     bool success = used == 0;
@@ -579,8 +747,8 @@ bool upload_batch() {
     // after an unexpected reset the server may receive at most a few batches
     // again, while NVS wear drops substantially during backlog recovery.
     const bool upload_complete = batch_end == end;
-    const bool checkpoint = (batch_end / kUploadBatchRecords) %
-                            kUploadPersistEveryBatches == 0;
+    const size_t checkpoint_slots = kUploadBatchRecords * kUploadPersistEveryBatches;
+    const bool checkpoint = cursor / checkpoint_slots != batch_end / checkpoint_slots;
     if (upload_complete || checkpoint) {
         const esp_err_t save_result = save_upload_state();
         if (save_result != ESP_OK) {
@@ -603,9 +771,7 @@ void history_task(void*) {
         if (xQueueReceive(record_queue, &pending, pdMS_TO_TICKS(100)) == pdTRUE) {
             do {
                 record_busy = true;
-                pending.record.flags = bms_slot_for_peer(pending.address);
-                const esp_err_t queued_result = pending.record.flags ?
-                    append_record(pending.record) : ESP_ERR_INVALID_STATE;
+                const esp_err_t queued_result = append_pending_record(pending);
                 if (queued_result != ESP_OK) {
                     dropped_records.fetch_add(1);
                     ESP_LOGE(TAG, "append queued record: %s",
@@ -851,7 +1017,8 @@ void bms_history_set_settings(const Settings& settings) {
     upload_failed = false;
 }
 
-bool bms_history_record(const BmsData& data, const uint8_t address[6], uint64_t timestamp_us) {
+bool bms_history_record(const BmsData& data, const uint8_t address[6],
+                        uint64_t timestamp_us, uint64_t received_monotonic_us) {
     if (!record_queue || !data.valid) return false;
     if (!address || timestamp_us < static_cast<uint64_t>(kEarliestValidEpoch) * 1000000ULL) {
         ++dropped_records;
@@ -860,7 +1027,14 @@ bool bms_history_record(const BmsData& data, const uint8_t address[6], uint64_t 
     PendingRecord pending = {};
     HistoryRecord& record = pending.record;
     record.timestamp = timestamp_us;
+    pending.received_monotonic_us = received_monotonic_us;
     std::memcpy(pending.address, address, 6);
+    pending.cell_count = std::min<size_t>(data.cell_count, APP_MAX_CELLS);
+    for (size_t cell = 0; cell < pending.cell_count; ++cell) {
+        const float voltage = data.cell_voltage[cell];
+        pending.cell_voltage_mv[cell] = std::isfinite(voltage) && voltage >= 0.0f && voltage < 65.535f
+            ? static_cast<uint16_t>(std::lround(voltage * 1000.0f)) : UINT16_MAX;
+    }
     record.voltage_centi_v = static_cast<uint16_t>(std::clamp<long>(
         std::lround(data.total_voltage * 100.0f), 0, UINT16_MAX));
     record.power_w = static_cast<int16_t>(std::clamp<long>(

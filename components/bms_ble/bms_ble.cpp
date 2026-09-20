@@ -32,6 +32,7 @@ constexpr size_t kNotificationQueueDepth = 8;
 struct NotificationChunk {
     uint32_t generation;
     uint64_t timestamp_us;
+    uint64_t monotonic_us;
     uint8_t address[6];
     uint16_t length;
     uint8_t bytes[kNotificationSize];
@@ -48,11 +49,21 @@ bool target_has_exclusion;
 bool host_synced;
 std::atomic_uint32_t generation{1};
 uint32_t host_generation;
+uint32_t connection_generation;
+uint32_t last_cleanup_attempt_ms;
+bool cleanup_attempted;
 uint32_t parser_generation;
 uint32_t phase_started_ms;
 uint32_t last_request_ms;
 uint8_t info_attempts;
+bool status_request_sent;
 std::atomic_uint32_t last_status_ms;
+std::atomic_uint32_t last_control_ms;
+std::atomic_uint32_t last_notification_ms;
+std::atomic_uint32_t notification_count;
+std::atomic_uint32_t status_frame_count;
+std::atomic_uint32_t checksum_error_count;
+std::atomic_uint32_t recovery_count;
 ble_npl_callout watchdog;
 ble_npl_event control_event;
 BmsSampleSink sample_sink;
@@ -98,9 +109,38 @@ void invalidate_data() {
     xSemaphoreGive(data_mutex);
 }
 void recover_connection(const char* reason) {
+    ++recovery_count;
     ESP_LOGW(TAG, "recover BLE: %s", reason);
     ++generation;
     invalidate_data();
+}
+
+// HCI disconnect/cancel submission is asynchronous and can fail. Keep owning
+// the old link until GAP confirms its removal; never scan over a lost handle.
+bool retire_connection(uint32_t now) {
+    if (cleanup_attempted && now - last_cleanup_attempt_ms < 1000) return false;
+    cleanup_attempted = true;
+    last_cleanup_attempt_ms = now;
+    ble_gap_disc_cancel();
+    if (ble_gap_conn_active()) {
+        const int result = ble_gap_conn_cancel();
+        if (result && result != BLE_HS_EALREADY) {
+            ESP_LOGW(TAG, "cancel connection failed: %d; will retry", result);
+            return false;
+        }
+        if (ble_gap_conn_active()) return false;
+    }
+    if (connection_handle != BLE_HS_CONN_HANDLE_NONE) {
+        const int result = ble_gap_terminate(connection_handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (result != BLE_HS_ENOTCONN) {
+            if (result && result != BLE_HS_EALREADY)
+                ESP_LOGW(TAG, "disconnect submission failed: %d; will retry", result);
+            return false;
+        }
+        connection_handle = BLE_HS_CONN_HANDLE_NONE;
+    }
+    cleanup_attempted = false;
+    return true;
 }
 
 bool uuid_matches_service(const ble_uuid_t* uuid) {
@@ -128,13 +168,14 @@ int subscription_written(uint16_t conn, const ble_gatt_error* error, ble_gatt_at
     if (!live_session(conn, context)) return 0;
     if (error->status) {
         ESP_LOGE(TAG, "subscribe failed: %d", error->status);
-        ble_gap_terminate(connection_handle, BLE_ERR_REM_USER_CONN_TERM);
+        recover_connection("subscribe failed");
         return 0;
     }
     connected = true;
     phase_started_ms = now_ms();
     last_request_ms = phase_started_ms - 3000;
     info_attempts = 0;
+    status_request_sent = false;
     ESP_LOGI(TAG, "JK notifications enabled; write=0x%04x notify=0x%04x cccd=0x%04x",
              write_handle, notify_handle, cccd_handle);
     return 0;
@@ -143,7 +184,7 @@ int subscription_written(uint16_t conn, const ble_gatt_error* error, ble_gatt_at
 void subscribe() {
     if (cccd_handle == kInvalidHandle) {
         ESP_LOGE(TAG, "CCCD not found");
-        ble_gap_terminate(connection_handle, BLE_ERR_REM_USER_CONN_TERM);
+        recover_connection("CCCD missing");
         return;
     }
     const uint8_t value[] = {1, 0};
@@ -178,7 +219,7 @@ int characteristic_discovered(uint16_t conn, const ble_gatt_error* error,
     } else if (error->status == BLE_HS_EDONE) {
         if (write_handle == kInvalidHandle || notify_handle == kInvalidHandle) {
             ESP_LOGE(TAG, "JK write/notify characteristic missing");
-            ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+            recover_connection("write/notify characteristic missing");
         } else {
             if (ble_gattc_disc_all_dscs(conn, notify_handle, service_end, descriptor_discovered, session_context()))
                 recover_connection("descriptor discovery could not start");
@@ -201,7 +242,7 @@ int service_discovered(uint16_t conn, const ble_gatt_error* error,
     } else if (error->status == BLE_HS_EDONE) {
         if (!service_start) {
             ESP_LOGE(TAG, "JK service FFE0 missing");
-            ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+            recover_connection("service FFE0 missing");
         } else if (ble_gattc_disc_all_chrs(conn, service_start, service_end, characteristic_discovered, session_context()))
             recover_connection("characteristic discovery could not start");
     }
@@ -237,6 +278,7 @@ void consume_notification(const uint8_t* bytes, size_t length) {
         uint8_t sum = 0;
         for (size_t index = 0; index < 299; ++index) sum += receive_buffer[index];
         if (sum != receive_buffer[299]) {
+            ++checksum_error_count;
             std::memmove(receive_buffer, receive_buffer + 1, --receive_length);
             continue;
         }
@@ -264,8 +306,10 @@ void consume_notification(const uint8_t* bytes, size_t length) {
                 if (enabled && parser_generation == generation) {
                     latest_data = parsed;
                     last_status_ms = now_ms();
+                    ++status_frame_count;
                     ++data_revision;
-                    if (sample_sink) sample_sink(parsed, sample_context.address, sample_context.timestamp_us);
+                    if (sample_sink) sample_sink(parsed, sample_context.address,
+                                                 sample_context.timestamp_us, sample_context.monotonic_us);
                 }
                 xSemaphoreGive(data_mutex);
                 if (!status_logged) {
@@ -344,11 +388,18 @@ int gap_event(ble_gap_event* event, void* context) {
         }
         case BLE_GAP_EVENT_CONNECT:
             if (!enabled || static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context)) != generation) {
-                if (!event->connect.status) ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                if (!event->connect.status) {
+                    connection_handle = event->connect.conn_handle;
+                    connection_generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
+                    cleanup_attempted = false;
+                    recover_connection("late connection");
+                }
                 return 0;
             }
             if (event->connect.status) { start_scan(); return 0; }
             connection_handle = event->connect.conn_handle;
+            connection_generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
+            cleanup_attempted = false;
             cache_peer_address(connection_handle);
             device_info_received = false;
             service_start = service_end = 0;
@@ -359,19 +410,24 @@ int gap_event(ble_gap_event* event, void* context) {
                 recover_connection("service discovery could not start");
             return 0;
         case BLE_GAP_EVENT_DISCONNECT:
-            if (event->disconnect.conn.conn_handle != connection_handle) return 0;
+            if (event->disconnect.conn.conn_handle != connection_handle ||
+                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context)) != connection_generation) return 0;
             ESP_LOGW(TAG, "BLE disconnected reason=%d", event->disconnect.reason);
             connection_handle = BLE_HS_CONN_HANDLE_NONE;
             peer_address = 0;
-            recover_connection("link disconnected");
+            cleanup_attempted = false;
+            if (host_generation == generation) recover_connection("link disconnected");
             return 0;
         case BLE_GAP_EVENT_NOTIFY_RX: {
             if (!live_session(event->notify_rx.conn_handle, context)) return 0;
+            ++notification_count;
+            last_notification_ms = now_ms();
             NotificationChunk chunk = {};
             chunk.generation = host_generation;
             timeval tv = {};
             gettimeofday(&tv, nullptr);
             chunk.timestamp_us = static_cast<uint64_t>(tv.tv_sec) * 1000000ULL + tv.tv_usec;
+            chunk.monotonic_us = esp_timer_get_time();
             bms_ble_peer_address_copy(chunk.address);
             chunk.length = std::min<size_t>(OS_MBUF_PKTLEN(event->notify_rx.om), sizeof(chunk.bytes));
             os_mbuf_copydata(event->notify_rx.om, 0, chunk.length, chunk.bytes);
@@ -389,18 +445,16 @@ void on_reset(int reason) {
     ESP_LOGW(TAG, "host reset: %d", reason);
     host_synced = false;
     connection_handle = BLE_HS_CONN_HANDLE_NONE;
+    cleanup_attempted = false;
     recover_connection("host reset");
 }
 
 void control(ble_npl_event*) {
+    const uint32_t now = now_ms();
+    last_control_ms = now;
     if (!host_synced) return;
     if (host_generation != generation) {
-        ble_gap_disc_cancel();
-        if (ble_gap_conn_active()) ble_gap_conn_cancel();
-        if (connection_handle != BLE_HS_CONN_HANDLE_NONE) {
-            ble_gap_terminate(connection_handle, BLE_ERR_REM_USER_CONN_TERM);
-            connection_handle = BLE_HS_CONN_HANDLE_NONE;
-        }
+        if (!retire_connection(now)) return;
         peer_address = 0;
         host_generation = generation.load();
         xSemaphoreTake(data_mutex, portMAX_DELAY);
@@ -418,7 +472,6 @@ void control(ble_npl_event*) {
         invalidate_data();
     }
     if (!enabled) return;
-    const uint32_t now = now_ms();
     if (!connected) {
         if ((connection_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_active()) &&
             now - phase_started_ms >= 12000) recover_connection("discovery timeout");
@@ -433,14 +486,30 @@ void control(ble_npl_event*) {
         send_request(0x97);
         return;
     }
+    // 0x96 starts the continuous notification stream. Repeating it can make
+    // the BMS beep even while the BLE link and incoming data remain healthy.
+    if (!status_request_sent) {
+        if (send_request(0x96) != ESP_OK) {
+            recover_connection("status request failed");
+            return;
+        }
+        status_request_sent = true;
+        phase_started_ms = now; // Give the first status its own timeout window.
+        ESP_LOGI(TAG, "JK status stream requested once for this connection");
+    }
     const uint32_t last = last_status_ms.load();
-    if (now - (last ? last : phase_started_ms) >= 12000) {
+    // The parser runs concurrently. Read the clock AFTER its timestamp so a
+    // just-published frame cannot underflow unsigned age and trigger recovery.
+    if (now_ms() - (last ? last : phase_started_ms) >= 12000) {
+        const auto diagnostic = bms_ble_diagnostics();
+        ESP_LOGW(TAG, "status stalled: rx=%lu frames=%lu bad_crc=%lu rx_age=%ld ms status_age=%ld ms",
+                 static_cast<unsigned long>(diagnostic.notifications),
+                 static_cast<unsigned long>(diagnostic.status_frames),
+                 static_cast<unsigned long>(diagnostic.checksum_errors),
+                 static_cast<long>(diagnostic.notification_age_ms),
+                 static_cast<long>(diagnostic.status_age_ms));
         recover_connection("status stream timeout");
         return;
-    }
-    if (now - last_request_ms >= 2000) {
-        last_request_ms = now;
-        if (send_request(0x96) != ESP_OK) recover_connection("status request failed");
     }
 }
 
@@ -575,4 +644,17 @@ esp_err_t send_request(uint8_t command) {
         : ble_gattc_write_flat(connection_handle, write_handle, request, length, nullptr, nullptr);
     return result ? ESP_FAIL : ESP_OK;
 }
+}
+
+BmsBleDiagnostics bms_ble_diagnostics() {
+    // Snapshot timestamps before the clock, just like the stream watchdog.
+    const uint32_t control = last_control_ms.load();
+    const uint32_t notification = last_notification_ms.load();
+    const uint32_t status = last_status_ms.load();
+    const uint32_t now = now_ms();
+    const auto age = [now](uint32_t timestamp) -> int32_t {
+        return timestamp ? static_cast<int32_t>(std::min<uint32_t>(now - timestamp, INT32_MAX)) : -1;
+    };
+    return {notification_count.load(), status_frame_count.load(), checksum_error_count.load(),
+            recovery_count.load(), age(control), age(notification), age(status)};
 }

@@ -73,6 +73,8 @@ uint32_t last_rendered_weather_revision;
 uint32_t last_rendered_nas_revision;
 uint32_t ui_status_revision;
 uint32_t last_rendered_status_revision;
+uint32_t last_render_failure_log_ms;
+uint32_t last_bms_health_log_ms;
 bool boot_location_acquired;
 bool wifi_was_connected;
 bool button_hold_active;
@@ -201,7 +203,17 @@ void render_current() {
     if (app_shell.current() == AppId::BMS && bms_notice_until_ms &&
         static_cast<int32_t>(now_ms() - bms_notice_until_ms) < 0) return;
     const bool rendered = current_module().render(snapshot);
-    if (!rendered) return;
+    if (!rendered) {
+        const uint32_t now = now_ms();
+        if (now - last_render_failure_log_ms >= 5000) {
+            last_render_failure_log_ms = now;
+            ESP_LOGW(TAG, "UI render deferred: page=%u bms=%lu drawn=%lu; retry pending",
+                     static_cast<unsigned>(snapshot.page),
+                     static_cast<unsigned long>(snapshot.bms_revision),
+                     static_cast<unsigned long>(last_rendered_bms_revision));
+        }
+        return;
+    }
     last_render_ms = now_ms();
     last_rendered_bms_revision = snapshot.bms_revision;
     last_rendered_gps_revision = snapshot.gps_revision;
@@ -745,6 +757,18 @@ void update_clock_module(uint32_t current_ms) {
 }
 
 void update_bms_module(uint32_t current_ms) {
+    if (current_ms - last_bms_health_log_ms >= 30000) {
+        last_bms_health_log_ms = current_ms;
+        const auto health = bms_ble_diagnostics();
+        ESP_LOGI(TAG, "BMS health: link=%d host_age=%ld rx_age=%ld status_age=%ld ms "
+                 "rx=%lu frames=%lu bad_crc=%lu recoveries=%lu bms=%lu drawn=%lu gps=%lu page=%u",
+                 snapshot.ble_connected, static_cast<long>(health.control_age_ms),
+                 static_cast<long>(health.notification_age_ms), static_cast<long>(health.status_age_ms),
+                 static_cast<unsigned long>(health.notifications), static_cast<unsigned long>(health.status_frames),
+                 static_cast<unsigned long>(health.checksum_errors), static_cast<unsigned long>(health.recoveries),
+                 static_cast<unsigned long>(snapshot.bms_revision), static_cast<unsigned long>(last_rendered_bms_revision),
+                 static_cast<unsigned long>(snapshot.gps_revision), static_cast<unsigned>(snapshot.page));
+    }
     const bool status_changed = last_rendered_status_revision != ui_status_revision;
     const bool bms_changed = last_rendered_bms_revision != snapshot.bms_revision;
     const bool gps_changed = last_rendered_gps_revision != snapshot.gps_revision;
@@ -831,8 +855,9 @@ extern "C" void app_main() {
     if (result != ESP_OK) ESP_LOGW(TAG, "network init: %s", esp_err_to_name(result));
     else apply_network_settings();
     ESP_ERROR_CHECK(bms_history_init(snapshot.settings));
-    bms_ble_set_sample_sink([](const BmsData& data, const uint8_t address[6], uint64_t timestamp_us) {
-        bms_history_record(data, address, timestamp_us);
+    bms_ble_set_sample_sink([](const BmsData& data, const uint8_t address[6],
+                               uint64_t timestamp_us, uint64_t monotonic_us) {
+        bms_history_record(data, address, timestamp_us, monotonic_us);
     });
     ESP_ERROR_CHECK(weather_init(snapshot.settings));
     ESP_ERROR_CHECK(nas_monitor_init(snapshot.settings));

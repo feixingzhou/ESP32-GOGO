@@ -21,6 +21,11 @@ void apply_pending() {
         bms_ble_set_target(value.bms_names[id],value.bms_addresses[id],bms_excluded_mac(value));
     }
     control(nullptr);
+    if(connection_handle!=BLE_HS_CONN_HANDLE_NONE && host_generation!=generation) {
+        ble_gap_event event={};event.type=BLE_GAP_EVENT_DISCONNECT;
+        event.disconnect.conn.conn_handle=connection_handle;
+        gap_event(&event,session_context());control(nullptr);
+    }
 }
 void advertise(const ble_addr_t& address) {
     static const uint8_t name[]="JK_BMS";

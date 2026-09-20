@@ -16,9 +16,13 @@ inline int writes=0,fail_write=-1,http_status=204;
 inline bool torn_write=false;
 inline std::string post_body,write_url;
 inline std::string fail_nvs_key;
+inline bool fail_psram_alloc=false;
+inline int fail_read_offset=-1;
+inline std::vector<std::string> posts;
 }
 inline const esp_partition_t* esp_partition_find_first(int,int,const char*) {return &fake::partition;}
 inline int esp_partition_read(const esp_partition_t* p,size_t offset,void* out,size_t n) {
+ if(fake::fail_read_offset>=0&&offset==static_cast<size_t>(fake::fail_read_offset))return ESP_FAIL;
  if(offset+n>p->size)return ESP_FAIL;std::memcpy(out,fake::flash.data()+p->address+offset,n);return ESP_OK;
 }
 inline int esp_flash_read(void*,void* out,uint32_t address,uint32_t n) {
@@ -52,7 +56,7 @@ inline int nvs_set_u32(int h,const char* k,uint32_t v) {if(fake::fail_nvs_key==k
 inline int nvs_set_u8(int h,const char* k,uint8_t v) {return nvs_set_blob(h,k,&v,1);}
 inline int nvs_commit(int) {fake::committed=fake::nvs;return ESP_OK;}
 inline int esp_read_mac(uint8_t* mac,int) {std::memset(mac,1,6);return ESP_OK;}
-inline void* heap_caps_malloc(size_t n,int) {return std::malloc(n);}
+inline void* heap_caps_malloc(size_t n,int caps) {return fake::fail_psram_alloc&&(caps&MALLOC_CAP_SPIRAM)?nullptr:std::malloc(n);}
 inline void heap_caps_free(void* p) {std::free(p);}
 inline bool network_sta_connected() {return true;}
 constexpr auto esp_crt_bundle_attach=nullptr;
@@ -64,6 +68,6 @@ inline esp_http_client_handle_t esp_http_client_init(const esp_http_client_confi
 inline void esp_http_client_set_method(void*,int) {}
 inline void esp_http_client_set_header(void*,const char*,const char*) {}
 inline void esp_http_client_set_post_field(void*,const char* p,int n) {fake::post_body.assign(p,n);}
-inline int esp_http_client_perform(void*) {return ESP_OK;}
+inline int esp_http_client_perform(void*) {fake::posts.push_back(fake::post_body);return ESP_OK;}
 inline int esp_http_client_get_status_code(void*) {return fake::http_status;}
 inline void esp_http_client_cleanup(void*) {}

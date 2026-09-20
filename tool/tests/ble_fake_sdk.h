@@ -22,10 +22,11 @@
 using esp_err_t=int;
 constexpr int ESP_OK=0,ESP_FAIL=-1,ESP_ERR_NO_MEM=1,ESP_ERR_INVALID_STATE=2,
     ESP_ERR_INVALID_SIZE=3,ESP_ERR_NOT_FOUND=4;
-#define ESP_LOGI(...) ((void)0)
-#define ESP_LOGW(...) ((void)0)
-#define ESP_LOGE(...) ((void)0)
-#define ESP_LOGD(...) ((void)0)
+template<typename... Args> inline void fake_log(Args&&...) {}
+#define ESP_LOGI(...) fake_log(__VA_ARGS__)
+#define ESP_LOGW(...) fake_log(__VA_ARGS__)
+#define ESP_LOGE(...) fake_log(__VA_ARGS__)
+#define ESP_LOGD(...) fake_log(__VA_ARGS__)
 #define ESP_RETURN_ON_ERROR(expr,...) do {auto rc=(expr);if(rc!=ESP_OK)return rc;}while(0)
 constexpr int ESP_LOG_WARN=1,MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
 inline void esp_log_level_set(const char*,int) {}
@@ -62,7 +63,8 @@ inline int xTaskCreateWithCaps(void(*)(void*),const char*,unsigned,void*,int,Tas
 inline int xTaskCreate(void(*)(void*),const char*,unsigned,void*,int,TaskHandle_t*) {return pdPASS;}
 inline void vTaskDeleteWithCaps(void*) {}
 namespace fake {inline uint32_t now=1000;inline int notifications=0,terminations=0,cancels=0,info_requests=0,status_requests=0;inline bool scanning=false,connecting=false;inline uint32_t last_connect_generation=0;}
-inline int64_t esp_timer_get_time() {return static_cast<int64_t>(fake::now)*1000;}
+namespace fake {inline int terminate_result=0,cancel_result=0;inline void(*clock_hook)()=nullptr;}
+inline int64_t esp_timer_get_time() {const auto value=static_cast<int64_t>(fake::now)*1000;if(fake::clock_hook){auto hook=fake::clock_hook;fake::clock_hook=nullptr;hook();}return value;}
 inline TickType_t xTaskGetTickCount() {return fake::now;}
 inline void vTaskDelay(unsigned ms) {fake::now+=ms;}
 inline void xTaskNotifyGive(TaskHandle_t) {++fake::notifications;}
@@ -80,7 +82,7 @@ inline void nimble_port_freertos_init(void(*)(void*)) {}
 inline void nimble_port_freertos_deinit() {}
 struct {void(*reset_cb)(int);void(*sync_cb)();} ble_hs_cfg;
 inline void ble_hs_id_infer_auto(int,uint8_t* out) {*out=0;}
-constexpr int BLE_HS_CONN_HANDLE_NONE=0xffff,BLE_HS_FOREVER=0,BLE_HS_EALREADY=10,BLE_HS_EDONE=11,
+constexpr int BLE_HS_CONN_HANDLE_NONE=0xffff,BLE_HS_FOREVER=0,BLE_HS_EALREADY=10,BLE_HS_EDONE=11,BLE_HS_ENOTCONN=12,
     BLE_ERR_REM_USER_CONN_TERM=19,BLE_UUID_TYPE_16=16,BLE_GATT_DSC_CLT_CFG_UUID16=0x2902,
     BLE_GATT_CHR_PROP_WRITE=1,BLE_GATT_CHR_PROP_WRITE_NO_RSP=2,BLE_GATT_CHR_PROP_NOTIFY=4,BLE_UUID_STR_LEN=40;
 enum {BLE_GAP_EVENT_DISC,BLE_GAP_EVENT_CONNECT,BLE_GAP_EVENT_DISCONNECT,BLE_GAP_EVENT_NOTIFY_RX};
@@ -111,9 +113,9 @@ inline int ble_hs_adv_parse_fields(ble_hs_adv_fields* f,const uint8_t* p,size_t 
 inline int ble_gap_disc(uint8_t,int,ble_gap_disc_params*,int(*)(ble_gap_event*,void*),void*) {if(fake::scanning)return BLE_HS_EALREADY;fake::scanning=true;return 0;}
 inline int ble_gap_disc_cancel() {fake::scanning=false;return 0;}
 inline int ble_gap_conn_active() {return fake::connecting;}
-inline int ble_gap_conn_cancel() {fake::connecting=false;++fake::cancels;return 0;}
+inline int ble_gap_conn_cancel() {++fake::cancels;if(!fake::cancel_result)fake::connecting=false;return fake::cancel_result;}
 inline int ble_gap_connect(uint8_t,const ble_addr_t* peer,int,void*,int(*)(ble_gap_event*,void*),void* ctx) {fake::connected_peer=*peer;fake::connecting=true;fake::last_connect_generation=reinterpret_cast<uintptr_t>(ctx);return 0;}
-inline int ble_gap_terminate(uint16_t,int) {++fake::terminations;return 0;}
+inline int ble_gap_terminate(uint16_t,int) {++fake::terminations;return fake::terminate_result;}
 inline int ble_gap_conn_find(uint16_t,ble_gap_conn_desc* d) {d->peer_id_addr=fake::connected_peer;return 0;}
 template<class F> int ble_gattc_disc_all_svcs(uint16_t,F,void*) {return 0;}
 template<class F> int ble_gattc_disc_all_chrs(uint16_t,uint16_t,uint16_t,F,void*) {return 0;}

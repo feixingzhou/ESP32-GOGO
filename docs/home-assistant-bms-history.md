@@ -5,9 +5,9 @@
 ## 固件行为
 
 - 只在 JK BMS 仪表应用运行时记录；退出仪表或进入休眠时停止采样。
-- 每收到一帧有效的 JK 状态数据就记录一条，不另做降采样。当前轮询约每 2 秒一帧。
-- 每条包含：总电压、功率、SOC、电池温度 1、电池温度 2、MOS 温度和最大单体压差。
-- `bmslog` 使用独立的 512 KiB 原始 Flash 分区，最多保存 26,112 条。按 2 秒一条估算约 14.5 小时；实际时长随 BMS 返回频率变化。
+- 每收到一帧有效的 JK 状态数据，就记录总电压、功率、SOC、电池温度 1、电池温度 2、MOS 温度和最大单体压差，不对这些核心字段另做降频。
+- 每串电压单独按每块 BMS 至少间隔 3 秒记录一组；BLE 接收与屏幕显示仍使用每帧新数据。没有新有效帧时不生成历史点。
+- `bmslog` 在 16MB 构建中占 6 MiB，按核心数据每秒一帧、16 串电压每 3 秒一组估算约保存 43.5 小时；8MB 构建占 2 MiB，约 14.5 小时。页面存储/待上传条数按 24 字节单元计数，16 串电压组额外占两个单元，不等于原始状态帧数。
 - 写满后按 4 KiB 扇区循环覆盖最旧记录。还没成功上传就被覆盖的记录计入“丢弃”。
 - 设备时间早于 2024-01-01 时不记录，避免产生错误时间轴。正常情况下 RTC 深睡保持、GPS RMC、首页 SNTP 都能校时。
 - 退出仪表返回首页时立即开启一次 Wi-Fi 上传窗口；以后每次首页定时联网或进入持续联网应用，也会检查未上传记录。
@@ -25,7 +25,7 @@
 3. 创建一个只对 `gogo` Bucket 有写权限的 API Token，供 GOGO 使用。
 4. 如需 Grafana或 HA 查询，再单独创建只读 Token，不要复用设备写入 Token。
 
-固件使用 InfluxDB 官方的 `POST /api/v2/write`、line protocol 和秒级原始时间戳。参考 [InfluxDB 2 写入说明](https://docs.influxdata.com/influxdb/v2/get-started/write/)。
+固件使用 InfluxDB 官方的 `POST /api/v2/write`、line protocol 和微秒级原始时间戳（`precision=us`）。参考 [InfluxDB 2 写入说明](https://docs.influxdata.com/influxdb/v2/get-started/write/)。
 
 ## 2. 配置 GOGO
 
@@ -58,7 +58,7 @@ from(bucket: "gogo")
 | InfluxDB 名称 | 含义 | 单位/类型 |
 |---|---|---|
 | measurement | `gogo_bms` | 固定值 |
-| tag `device` | `gogo_<STA MAC>` | 多台设备区分标签 |
+| tag `device` | `jk_bms_<规范化保护板MAC>` | 按保护板身份区分；仅无法追溯身份的旧记录沿用旧标签 |
 | `voltage_v` | 总电压 | V，浮点 |
 | `power_w` | 功率，可为负 | W，整数 |
 | `soc_percent` | 电量 SOC | %，整数 |
@@ -66,6 +66,8 @@ from(bucket: "gogo")
 | `battery_temp_2_c` | 电池温度 2 | °C，浮点 |
 | `mos_temp_c` | MOS 温度 | °C，浮点 |
 | `cell_diff_mv` | 最大单体压差 | mV，整数 |
+
+单体电压使用同一 Bucket 中的 `gogo_bms_cells` measurement，字段为 `cell_01_v`、`cell_02_v` 等，单位 V、精度 0.001 V；`device` 与核心数据相同。记录间隔、兼容性和 Grafana 查询见 [单体电压历史说明](bms-cell-history-2026-09-20.md)。
 
 ## 4. 在 Home Assistant 中看历史曲线
 
