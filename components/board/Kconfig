@@ -1,0 +1,29 @@
+menu "Board variant"
+
+    choice BOARD_VARIANT
+        prompt "Board variant"
+        default BOARD_VARIANT_GOGO2
+        help
+            同一套代码按硬件代际编译两套固件：
+            ESP32-GOGO 为一代码板（含 OV5640 相机、旧 GPIO 分配）；
+            ESP32-GOGO2 为二代码板（无相机、新 GPIO 分配、熄屏停 GPS）。
+            两代引脚和摄像头硬件不同，刷机时必须选对机型，不能混刷。
+
+        config BOARD_VARIANT_GOGO
+            bool "ESP32-GOGO (gen 1, with camera)"
+
+        config BOARD_VARIANT_GOGO2
+            bool "ESP32-GOGO2 (gen 2, no camera)"
+    endchoice
+
+    config BOARD_MODEL
+        string
+        default "ESP32-GOGO" if BOARD_VARIANT_GOGO
+        default "ESP32-GOGO2" if BOARD_VARIANT_GOGO2
+
+    config BOARD_AP_PREFIX
+        string
+        default "ESP-GOGO" if BOARD_VARIANT_GOGO
+        default "ESP32-GOGO2" if BOARD_VARIANT_GOGO2
+
+endmenu

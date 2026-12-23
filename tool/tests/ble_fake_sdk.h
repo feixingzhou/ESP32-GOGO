@@ -60,7 +60,7 @@ inline void xQueueReset(QueueHandle_t q) {q->items.clear();}
 inline void vQueueDelete(QueueHandle_t q) {delete q;}
 inline void vQueueDeleteWithCaps(QueueHandle_t q) {assert(q->caps);delete q;}
 inline int xTaskCreateWithCaps(void(*)(void*),const char*,unsigned,void*,int,TaskHandle_t* out,unsigned) {if(out)*out=reinterpret_cast<void*>(1);return pdPASS;}
-inline int xTaskCreate(void(*)(void*),const char*,unsigned,void*,int,TaskHandle_t*) {return pdPASS;}
+inline int xTaskCreate(void(*)(void*),const char*,unsigned,void*,int,TaskHandle_t* out) {if(out)*out=reinterpret_cast<void*>(1);return pdPASS;}
 inline void vTaskDeleteWithCaps(void*) {}
 namespace fake {inline uint32_t now=1000;inline int notifications=0,terminations=0,cancels=0,info_requests=0,status_requests=0;inline bool scanning=false,connecting=false;inline uint32_t last_connect_generation=0;}
 namespace fake {inline int terminate_result=0,cancel_result=0;inline void(*clock_hook)()=nullptr;}
@@ -68,6 +68,7 @@ inline int64_t esp_timer_get_time() {const auto value=static_cast<int64_t>(fake:
 inline TickType_t xTaskGetTickCount() {return fake::now;}
 inline void vTaskDelay(unsigned ms) {fake::now+=ms;}
 inline void xTaskNotifyGive(TaskHandle_t) {++fake::notifications;}
+inline unsigned ulTaskNotifyTake(int, TickType_t) {return 0;}
 struct ble_npl_event {void(*callback)(ble_npl_event*);};
 struct ble_npl_callout {};
 inline void* nimble_port_get_dflt_eventq() {return nullptr;}

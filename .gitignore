@@ -10,3 +10,7 @@
 *.pyc
 __pycache__/
 /tool/font/node_modules/
+/sdkconfig.gogo
+/sdkconfig.gogo2
+/sdkconfig.gogo.16m
+/sdkconfig.gogo2.16m

@@ -22,6 +22,9 @@ static lv_display_t* lvgl_display;
 static uint8_t brightness = 100;
 
 static bool ready;
+static bool sleeping;
+static bool ui_paused;
+static bool resume_anim_timer;
 
 static esp_err_t apply_backlight(uint8_t percent) {
     const uint32_t duty = percent * 1023U / 100U;
@@ -181,7 +184,7 @@ lv_display_t* display_lvgl_handle(void) {
 esp_err_t display_set_brightness(uint8_t percent) {
     if (percent > 100) percent = 100;
     brightness = percent;
-    return apply_backlight(percent);
+    return sleeping ? ESP_OK : apply_backlight(percent);
 }
 
 esp_err_t display_set_rotation(lv_display_rotation_t rotation) {
@@ -241,12 +244,48 @@ esp_err_t display_draw_rgb565(int x, int y, int width, int height,
     return result;
 }
 
+static void pause_ui_locked(void) {
+    if (ui_paused) return;
+    lv_timer_pause(lv_display_get_refr_timer(lvgl_display));
+    lv_timer_t* const animations = lv_anim_get_timer();
+    resume_anim_timer = !lv_timer_get_paused(animations);
+    lv_timer_pause(animations);
+    lvgl_port_stop();
+    // A disabled LVGL handler returns 1 ms on every pass. With rendering
+    // and animations paused, it can report idle to the port instead.
+    lv_timer_enable(true);
+    ui_paused = true;
+}
+
 esp_err_t display_sleep(void) {
-    return apply_backlight(0);
+    if (sleeping) return ESP_OK;
+    if (!lvgl_port_lock(250)) return ESP_ERR_TIMEOUT;
+    esp_err_t result = apply_backlight(0);
+    if (result == ESP_OK) {
+        // The SPI driver drains pending pixel transfers before sending DISPOFF.
+        result = esp_lcd_panel_disp_on_off(panel_handle, false);
+        if (result == ESP_OK) {
+            // The gallery already stops LVGL while drawing directly to SPI.
+            pause_ui_locked();
+            sleeping = true;
+        } else {
+            apply_backlight(brightness);
+        }
+    }
+    lvgl_port_unlock();
+    return result;
 }
 
 esp_err_t display_wake(void) {
-    return apply_backlight(brightness);
+    if (!sleeping) return ESP_OK;
+    if (!lvgl_port_lock(250)) return ESP_ERR_TIMEOUT;
+    esp_err_t result = esp_lcd_panel_disp_on_off(panel_handle, true);
+    if (result == ESP_OK) {
+        result = apply_backlight(brightness);
+        if (result == ESP_OK) sleeping = false;
+    }
+    lvgl_port_unlock();
+    return result;
 }
 
 esp_err_t display_clear(void) {
@@ -288,15 +327,20 @@ esp_err_t display_prepare_deep_sleep(void) {
 }
 
 void display_pause_ui(void) {
-    if (ready) lvgl_port_stop();
+    if (!ready || !lvgl_port_lock(0)) return;
+    pause_ui_locked();
+    lvgl_port_unlock();
 }
 
 void display_resume_ui(void) {
-    if (!ready) return;
-    lvgl_port_resume();
-    if (lvgl_port_lock(100)) {
-        lv_obj_invalidate(lv_screen_active());
-        lvgl_port_unlock();
-        lvgl_port_task_wake(LVGL_PORT_EVENT_USER, NULL);
+    if (!ready || !lvgl_port_lock(0)) return;
+    if (ui_paused) {
+        lvgl_port_resume();
+        lv_timer_resume(lv_display_get_refr_timer(lvgl_display));
+        if (resume_anim_timer) lv_timer_resume(lv_anim_get_timer());
+        ui_paused = false;
     }
+    lv_obj_invalidate(lv_screen_active());
+    lvgl_port_unlock();
+    lvgl_port_task_wake(LVGL_PORT_EVENT_USER, NULL);
 }

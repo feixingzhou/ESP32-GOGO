@@ -1,4 +1,8 @@
 #include "network.h"
+#include "sdkconfig.h"
+#ifndef CONFIG_BOARD_AP_PREFIX
+#define CONFIG_BOARD_AP_PREFIX "ESP-GOGO"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -24,7 +28,7 @@
 
 namespace {
 constexpr const char* TAG = "network";
-constexpr const char* kApSsidPrefix = "ESP-GOGO";
+constexpr const char* kApSsidPrefix = CONFIG_BOARD_AP_PREFIX;
 constexpr const char* kDefaultApPassword = "12345678";
 constexpr const char* kWifiCountryCode = "CN";
 constexpr int64_t kStaConnectTimeoutUs = 20LL * 1000 * 1000;

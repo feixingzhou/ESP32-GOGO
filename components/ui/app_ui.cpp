@@ -1,4 +1,8 @@
 #include "app_ui.h"
+#include "sdkconfig.h"
+#ifndef CONFIG_BOARD_MODEL
+#define CONFIG_BOARD_MODEL "ESP32-GOGO"
+#endif
 #include "app_shell.h"
 #include "ui_layout.h"
 #include "bambu_cloud.h"
@@ -2144,7 +2148,7 @@ esp_err_t app_ui_init() {
   if (!lvgl_port_lock(100)) return ESP_ERR_TIMEOUT;
   createKeyHoldIndicator();
   lvgl_port_unlock();
-  app_ui_show_message("ESP32-GOGO", "启动中");
+  app_ui_show_message(CONFIG_BOARD_MODEL, "启动中");
   return ESP_OK;
 }
 

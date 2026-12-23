@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <memory>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -270,20 +271,28 @@ esp_err_t status_handler(httpd_req_t* request) {
     size_t total = 0;
     size_t used = 0;
     esp_littlefs_info("littlefs", &total, &used);
-    // httpd has a deliberately small task stack. AppSnapshot is copied below,
-    // so keep the JSON and escape work buffers out of that task's stack.
-    // HTTPD async mode is disabled in sdkconfig; handlers are serialized. If
-    // it is enabled, make these buffers request-local or guard them with a mutex.
-    static char response[3072];
+    // JSON scratch is needed only while serving this request. Keep it off
+    // both the HTTP task stack and the internal heap used by Wi-Fi and TLS.
+    struct StatusBuffers {
+        char response[3072];
+        char escaped_ssid[67];
+        char escaped_bms_name[67];
+        char escaped_nas_url[321];
+        char escaped_nas_user[65];
+        char escaped_influx_url[321];
+        char escaped_influx_org[129];
+        char escaped_influx_bucket[129];
+        char escaped_ap_ssid[67];
+    };
+    std::unique_ptr<StatusBuffers, decltype(&heap_caps_free)> buffers(
+        static_cast<StatusBuffers*>(heap_caps_malloc(
+            sizeof(StatusBuffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+        heap_caps_free);
+    if (!buffers) return send_error(request, "503 Service Unavailable", "状态缓冲区不足");
+    auto& [response, escaped_ssid, escaped_bms_name, escaped_nas_url,
+           escaped_nas_user, escaped_influx_url, escaped_influx_org,
+           escaped_influx_bucket, escaped_ap_ssid] = *buffers;
     size_t response_used = 0;
-    static char escaped_ssid[67];
-    static char escaped_bms_name[67];
-    static char escaped_nas_url[321];
-    static char escaped_nas_user[65];
-    static char escaped_influx_url[321];
-    static char escaped_influx_org[129];
-    static char escaped_influx_bucket[129];
-    static char escaped_ap_ssid[67];
     json_escape(escaped_ssid, sizeof(escaped_ssid), network_sta_ssid());
     json_escape(escaped_ap_ssid, sizeof(escaped_ap_ssid), network_ap_ssid());
     json_escape(escaped_bms_name, sizeof(escaped_bms_name),

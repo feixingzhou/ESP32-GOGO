@@ -1,5 +1,9 @@
 #include "weather.h"
 
+#include "sdkconfig.h"
+#ifndef CONFIG_BOARD_MODEL
+#define CONFIG_BOARD_MODEL "ESP32-GOGO"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -76,7 +80,7 @@ bool request(const char* url, int timeout_ms = 12000) {
     std::memset(response_buffer, 0, sizeof(*response_buffer));
     esp_http_client_config_t config = {};
     config.url = url;
-    config.user_agent = "ESP32-GOGO/0.1 (personal GPS weather display)";
+    config.user_agent = CONFIG_BOARD_MODEL "/0.1 (personal GPS weather display)";
     config.event_handler = http_event;
     config.user_data = response_buffer;
     config.timeout_ms = timeout_ms;

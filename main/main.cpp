@@ -19,7 +19,9 @@
 #include "board_config.h"
 #include "board_power.h"
 #include "button.h"
+#if CONFIG_BOARD_VARIANT_GOGO
 #include "camera_app.h"
+#endif
 #include "display.h"
 #include "esp_check.h"
 #include "esp_log.h"
@@ -119,15 +121,17 @@ void button_bms_module(button_event_t event);
 void button_settings_module(button_event_t event);
 void button_gallery_module(button_event_t event);
 void button_nas_module(button_event_t event);
+#if CONFIG_BOARD_VARIANT_GOGO
 AppPage camera_page();
-AppPage bambu_page_id();
 esp_err_t start_camera_module();
-esp_err_t start_bambu_module();
 void stop_camera_module(AppStopReason reason);
-void stop_bambu_module(AppStopReason reason);
 void update_camera_module(uint32_t current_ms);
-void update_bambu_module(uint32_t current_ms);
 void button_camera_module(button_event_t event);
+#endif
+AppPage bambu_page_id();
+esp_err_t start_bambu_module();
+void stop_bambu_module(AppStopReason reason);
+void update_bambu_module(uint32_t current_ms);
 void button_bambu_module(button_event_t event);
 bool render_lvgl_module(const AppSnapshot& current_snapshot);
 bool render_owned_module(const AppSnapshot& current_snapshot);
@@ -148,9 +152,11 @@ constexpr AppModule kAppModules[] = {
     {{AppId::NAS, "NAS", true}, nas_page, start_nas_module, stop_nas_module,
      update_nas_module, button_nas_module, render_lvgl_module,
      AppNetworkPolicy::CONTINUOUS, false},
+#if CONFIG_BOARD_VARIANT_GOGO
     {{AppId::CAMERA, "相机", true}, camera_page, start_camera_module,
      stop_camera_module, update_camera_module, button_camera_module,
      render_owned_module, AppNetworkPolicy::OFFLINE, false},
+#endif
     {{AppId::BAMBU, "拓竹打印机", true}, bambu_page_id, start_bambu_module, stop_bambu_module,
      update_bambu_module, button_bambu_module, render_lvgl_module,
      AppNetworkPolicy::CONTINUOUS, false},
@@ -215,6 +221,7 @@ void publish_snapshot() {
 
 void render_current() {
     publish_snapshot();
+    if (screen_asleep) return;
     if (app_shell.current() == AppId::BMS && bms_notice_until_ms &&
         static_cast<int32_t>(now_ms() - bms_notice_until_ms) < 0) return;
     const uint32_t printer_revision = bambu_cloud_revision();
@@ -240,7 +247,7 @@ void render_current() {
 }
 
 void update_gps_lifecycle() {
-    const esp_err_t result = current_module().keeps_gps_active
+    const esp_err_t result = !screen_asleep && current_module().keeps_gps_active
                                  ? gps_start()
                                  : (gps_stop(), ESP_OK);
     if (result != ESP_OK) {
@@ -471,10 +478,6 @@ esp_err_t start_bms_module() {
     bms_ble_set_target(snapshot.settings.bms_names[selected], snapshot.settings.bms_addresses[selected],
                        bms_excluded_mac(snapshot.settings));
     bms_ble_start();
-    const esp_err_t gps_result = gps_start();
-    if (gps_result != ESP_OK) {
-        ESP_LOGW(TAG, "start BMS GPS: %s", esp_err_to_name(gps_result));
-    }
     return ESP_OK;
 }
 
@@ -517,6 +520,7 @@ void stop_nas_module(AppStopReason) {
 }
 
 
+#if CONFIG_BOARD_VARIANT_GOGO
 AppPage camera_page() { return AppPage::CAMERA; }
 
 esp_err_t start_camera_module() {
@@ -530,6 +534,7 @@ esp_err_t start_camera_module() {
 }
 
 void stop_camera_module(AppStopReason) { camera_app_stop(); }
+#endif
 
 AppPage bambu_page_id() { return AppPage::BAMBU; }
 
@@ -551,7 +556,7 @@ bool render_lvgl_module(const AppSnapshot& current_snapshot) {
 }
 
 bool render_owned_module(const AppSnapshot&) {
-    // Gallery and camera draw directly to the panel while active.
+    // The gallery worker draws directly to the panel while it is active.
     return true;
 }
 
@@ -611,8 +616,10 @@ lv_display_rotation_t panel_rotation(DisplayOrientation orientation) {
 }
 
 void apply_display_orientation() {
+#if CONFIG_BOARD_VARIANT_GOGO
     // The camera owns the panel until its preview worker stops.
     if (snapshot.page == AppPage::CAMERA) return;
+#endif
     const lv_display_rotation_t rotation = panel_rotation(snapshot.settings.display_orientation);
     if (rotation == display_get_rotation()) return;
     static uint32_t last_failure;
@@ -696,6 +703,7 @@ void enter_sleep() {
                      esp_err_to_name(restart_result));
             app_shell.go_home();
         }
+        update_gps_lifecycle();
         render_current();
         last_activity_ms = now_ms();
         return;
@@ -724,6 +732,11 @@ void wake_screen(uint32_t current_ms) {
     screen_asleep = false;
     last_activity_ms = current_ms;
     ++ui_status_revision;
+    if (app_shell.current() != AppId::GALLERY) {
+        display_resume_ui();
+        render_current();
+    }
+    update_gps_lifecycle();
 }
 
 void sleep_screen() {
@@ -733,6 +746,7 @@ void sleep_screen() {
         return;
     }
     screen_asleep = true;
+    update_gps_lifecycle();
 }
 
 void handle_button(button_event_t event) {
@@ -848,9 +862,11 @@ void button_nas_module(button_event_t event) {
 }
 
 
+#if CONFIG_BOARD_VARIANT_GOGO
 void button_camera_module(button_event_t event) {
     if (event == BUTTON_EVENT_DOUBLE) go_home();
 }
+#endif
 
 void button_bambu_module(button_event_t event) {
     if (event == BUTTON_EVENT_SHORT) {
@@ -864,7 +880,7 @@ void button_bambu_module(button_event_t event) {
 }
 
 void render_or_publish(uint32_t current_ms, bool refresh_due) {
-    if (refresh_due) render_current();
+    if (refresh_due && !screen_asleep) render_current();
     else if (current_ms - last_publish_ms >= 250) publish_snapshot();
 }
 
@@ -917,7 +933,7 @@ void update_settings_module(uint32_t current_ms) {
 }
 
 void update_gallery_module(uint32_t current_ms) {
-    gallery_update(current_ms);
+    if (!screen_asleep) gallery_update(current_ms);
     if (current_ms - last_publish_ms >= 250) publish_snapshot();
 }
 
@@ -930,9 +946,11 @@ void update_nas_module(uint32_t current_ms) {
     render_or_publish(current_ms, refresh_due);
 }
 
+#if CONFIG_BOARD_VARIANT_GOGO
 void update_camera_module(uint32_t current_ms) {
     if (current_ms - last_publish_ms >= 250) publish_snapshot();
 }
+#endif
 
 void update_bambu_module(uint32_t current_ms) {
     render_or_publish(current_ms, last_rendered_status_revision != ui_status_revision ||
@@ -975,7 +993,9 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(display_set_rotation(panel_rotation(snapshot.settings.display_orientation)));
     ESP_ERROR_CHECK(app_ui_init());
     ESP_ERROR_CHECK(display_set_brightness(snapshot.settings.brightness));
+#if CONFIG_BOARD_VARIANT_GOGO
     ESP_ERROR_CHECK(camera_app_init(snapshot.settings));
+#endif
     ESP_ERROR_CHECK(button_init());
     ESP_ERROR_CHECK(gps_init(snapshot.settings.gps_update_hz));
     ESP_ERROR_CHECK(bms_ble_init(snapshot.settings.bms_name));
@@ -1004,7 +1024,7 @@ extern "C" void app_main() {
             wake_screen(now_ms());
             screen_wake_consumes_input = true;
         }
-        if (button_pressed != button_hold_active &&
+        if (!screen_asleep && button_pressed != button_hold_active &&
             app_ui_set_button_hold(button_pressed, button_pressed_ms(),
                                    BOARD_BUTTON_LONG_MS, BOARD_BUTTON_VERY_LONG_MS)) {
             button_hold_active = button_pressed;
@@ -1020,8 +1040,10 @@ extern "C" void app_main() {
             bms_ble_set_target(snapshot.settings.bms_names[selected], snapshot.settings.bms_addresses[selected],
                                bms_excluded_mac(snapshot.settings));
             nas_monitor_set_settings(snapshot.settings);
+#if CONFIG_BOARD_VARIANT_GOGO
             camera_app_set_settings(snapshot.settings);
-            if (!screen_asleep) display_set_brightness(snapshot.settings.brightness);
+#endif
+            display_set_brightness(snapshot.settings.brightness);
 
             gps_set_update_rate(snapshot.settings.gps_update_hz);
             weather_set_location(snapshot.settings.location_valid,
@@ -1032,7 +1054,7 @@ extern "C" void app_main() {
             ++ui_status_revision;
         }
 
-        apply_display_orientation();
+        if (!screen_asleep) apply_display_orientation();
         const uint32_t gps_revision = gps_state_revision();
         const bool gps_changed = gps_revision != snapshot.gps_revision;
         if (gps_changed) {
@@ -1091,6 +1113,9 @@ extern "C" void app_main() {
         current_module().update(current_ms);
 
         if (!screen_asleep && snapshot.settings.screen_sleep_sec &&
+#if CONFIG_BOARD_VARIANT_GOGO
+            snapshot.page != AppPage::CAMERA &&
+#endif
             current_ms - last_activity_ms >=
                 snapshot.settings.screen_sleep_sec * 1000ULL) {
             sleep_screen();

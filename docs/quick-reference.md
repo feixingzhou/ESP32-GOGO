@@ -4,25 +4,48 @@
 
 | 功能 | 原生实现 | 目录 |
 |---|---|---|
+| 板型与引脚 | Kconfig 板型选项、`board_config.h` | `components/board` |
 | 显示 | `esp_lcd`、ST7789、LVGL | `components/display`、`components/ui` |
 | BLE | ESP-NimBLE Central/Observer | `components/bms_ble` |
-| BMS 历史 | 512 KiB 原始 Flash 循环记录、InfluxDB v2 写入 | `components/bms_history` |
+| BMS 历史 | 24 字节 Flash 循环记录（16MB 为 6 MiB、8MB 为 2 MiB）、InfluxDB v2 写入 | `components/bms_history` |
 | Wi-Fi | `esp_wifi` STA/AP/APSTA、Modem-sleep | `components/network` |
 | Web | `esp_http_server` | `components/web` |
 | 设置/文件 | NVS、LittleFS | `components/storage` |
 | GPS | UART1 事件队列、NMEA GGA/RMC | `components/gps` |
+| 相机 | OV5640、esp32-camera（仅一代板型） | `components/camera` |
 
 ## 常用命令
 
 ```powershell
-C:\Espressif\frameworks\esp-idf-v6.0.2\export.bat
-idf.py build
-idf.py menuconfig
-idf.py -p COMx flash monitor
-idf.py size
+& "<ESP-IDF-6.0.2>\export.ps1"
+
+# 二代 16MB（默认，无相机）
+cmake --preset esp32s3-gogo2-16m
+cmake --build --preset esp32s3-gogo2-16m-build
+idf.py -B build-gogo2-16m -p COMx flash monitor
+
+# 一代 16MB（含相机）
+cmake --preset esp32s3-gogo-16m
+cmake --build --preset esp32s3-gogo-16m-build
+idf.py -B build-gogo-16m -p COMx flash monitor
+
+# 一代 8MB 兼容
+cmake --preset esp32s3-gogo-8m
+cmake --build --preset esp32s3-gogo-8m-build
+idf.py -B build-gogo-8m -p COMx flash monitor
+
+idf.py -B build-gogo2-16m menuconfig
+idf.py -B build-gogo2-16m size
 ```
 
-板级引脚统一维护在 `components/board/include/board_config.h`。
+机型由 `components/board/Kconfig` 的 `BOARD_VARIANT` 决定，默认值来自 `sdkconfig.board-gogo.defaults`（一代）或 `sdkconfig.board-gogo2.defaults`（二代），各 preset 通过 `SDKCONFIG_DEFAULTS` 叠加。板级引脚统一维护在 `components/board/include/board_config.h`：
+
+| 信号 | 一代（`BOARD_VARIANT_GOGO`） | 二代（`BOARD_VARIANT_GOGO2`） |
+|---|---|---|
+| LCD MOSI / SCLK / CS / DC / BL | 38 / 39 / 45 / 19 / 20 | 7 / 15 / 5 / 6 / 4 |
+| 按键（EXT0 低电平唤醒） | GPIO21 | GPIO14 |
+| GPS RX / TX / ON-OFF | 40 / 48 / 41 | 1 / 2 / 42 |
+| 相机 | OV5640，GPIO3 电源、GPIO4/5 SCCB、GPIO6/7/13/15 同步、GPIO8–18 数据 | 无相机组件 |
 
 字体和图片工具依赖 Pillow：`python -m pip install Pillow`。中文字体重新生成还需要 Node.js，并先执行 `npm install --prefix tool/font --no-save lv_font_conv`。
 
@@ -35,13 +58,17 @@ python tool/image/convert_image_to_r565.py input.png data/images/output.r565
 
 ## 分区
 
+16MB 预设使用 `partitions_16m.csv`：
+
 | 分区 | 大小 | 用途 |
 |---|---:|---|
 | NVS | 24 KiB | 设置和天气缓存 |
-| factory | 3.5 MiB | 应用 |
-| bmslog | 512 KiB | JK BMS 历史循环记录 |
-| LittleFS | 3968 KiB | 图片和天气素材 |
+| factory | 4 MiB | 应用 |
+| bmslog | 6 MiB | JK BMS 历史循环记录 |
+| LittleFS | 5.875 MiB | 图片和天气素材（起始 0xA10000） |
 | coredump | 64 KiB | 崩溃转储 |
+
+8MB 预设（仅一代兼容）使用 `partitions.csv`：factory 2.5 MiB、bmslog 2 MiB、LittleFS 3.375 MiB。
 
 ## Web
 
@@ -71,9 +98,9 @@ python tool/image/convert_image_to_r565.py input.png data/images/output.r565
 
 ## 休眠与唤醒
 
-进入深度休眠前先确认按键已经释放，再依次保存运行状态并停止 Web、天气、BLE、GPS 和 Wi-Fi，使 ST7789 进入 Sleep-In，最后关闭背光。GPIO20、GPIO41、GPIO45、GPIO19、GPIO38 和 GPIO39 通过 GPIO hold 保持安全电平。
+进入深度休眠前先确认按键已经释放，再依次保存运行状态并停止 Web、天气、BLE、GPS 和 Wi-Fi，使 ST7789 进入 Sleep-In，最后关闭背光。LCD 背光、GPS ON/OFF 和 LCD SPI 控制线通过 GPIO hold 保持安全电平（引脚按板型由 `board_config.h` 选择）。
 
-GPIO21 使用 EXT0 低电平唤醒。代码最多等待按键释放 2 秒；仍为低电平会在关闭外设前取消休眠，避免设备停留在半关闭状态。启动时解除 hold，并用 RTC 内存记录启动和深睡次数。
+按键（一代 GPIO21、二代 RTC GPIO14）使用 EXT0 低电平唤醒，并使能对应的 RTC 上拉。代码最多等待按键释放 2 秒；仍为低电平会在关闭外设前取消休眠，避免设备停留在半关闭状态。启动时解除 hold，并用 RTC 内存记录启动和深睡次数。
 
 ### 功耗优化建议
 
@@ -82,7 +109,7 @@ GPIO21 使用 EXT0 低电平唤醒。代码最多等待按键释放 2 秒；仍�
 1. 给 LCD 和 GPS 增加可控负载开关，避免模块静态漏电。
 2. 不需要 Web/天气时默认关闭 Wi-Fi；需要联网时再开启。
 3. 确认板载 LDO、USB-UART 和电源指示灯的静态消耗。
-4. 若 GPIO21 外部上拉已经可靠，可关闭内部上拉后复测。
+4. 若按键外部上拉已经可靠，可关闭内部上拉后复测。
 5. 若需要定时后台采样，再增加 Timer wake；当前只允许按键唤醒。
 
 ## BLE 兼容

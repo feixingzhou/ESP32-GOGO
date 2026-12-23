@@ -81,13 +81,7 @@ esp_err_t open_uart(uint32_t baud) {
                                             kUartEventDepth, &uart_queue, 0),
                         TAG, "install UART");
     ESP_RETURN_ON_ERROR(uart_param_config(BOARD_GPS_UART, &config), TAG, "configure UART");
-    // GPIO 48 is the board's GPS_TX pad (MCU -> GNSS module RXD; see
-    // board_config.h and the project README). ESP-IDF's uart_set_pin may log a
-    // benign "GPIO 48 is not usable" reservation warning because 48 sits in the
-    // ESP32-S3 VDD_SPI strapping group and is pre-marked reserved in the GPIO
-    // reservation bookkeeping; uart_set_pin still returns ESP_OK and routes TX
-    // correctly, so the PCAS config commands (baud rate PCAS01, update rate
-    // PCAS02, sentence selection PCAS03) all reach the module as expected.
+    // The module RXD connection is needed for PCAS configuration commands.
     ESP_RETURN_ON_ERROR(uart_set_pin(BOARD_GPS_UART, BOARD_GPS_TX, BOARD_GPS_RX,
                                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE), TAG, "route UART");
     uart_flush_input(BOARD_GPS_UART);

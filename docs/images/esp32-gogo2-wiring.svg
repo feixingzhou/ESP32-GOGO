@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="1300" viewBox="0 0 1360 1300" role="img" aria-labelledby="title desc">
+<title id="title">ESP32-GOGO2 接线图</title>
+<desc id="desc">开发板元件面朝上，USB-C 朝下。上部显示排针、信号和三对屏幕双绞线。下部以实线显示 ST7789 屏幕和两种 DX-GP22 模块的电源正极与地线。</desc>
+<defs>
+ <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#087f6d"/></marker>
+ <style>
+ text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+ .heading{font-weight:750;font-size:43px;fill:#152d44}
+ .desc{font-size:19px;fill:#466276}
+ .section{font-size:23px;font-weight:700}
+ .signal{font-size:17px;font-weight:650}
+ .pin{font-family:"Consolas",monospace;font-size:16px;font-weight:700}
+ .number{font-family:"Consolas",monospace;font-size:13px;fill:#6a7f90}
+ .body{font-size:17px;fill:#273f54}
+ .small{font-size:15px;fill:#466276}
+ line{stroke-width:2.2}
+ </style>
+</defs>
+<rect width="1360" height="1300" fill="#f4f7fb"/>
+<text x="50" y="74" class="heading">ESP32-GOGO2 接线图</text>
+<text x="51" y="111" class="desc">开发板元件面朝上，USB-C 朝下。针号从顶部向下数。</text>
+<path d="M50 140H1310" stroke="#d5dfe8"/>
+
+<rect x="550" y="158" width="307" height="647" rx="22" fill="#fff" stroke="#b9cddd" stroke-width="2"/>
+<text x="536" y="179" text-anchor="end" class="small">J1 左排</text>
+<text x="855" y="179" dx="24" class="small">J2 右排</text>
+<rect x="634" y="229" width="140" height="160" rx="12" fill="#edf2f7" stroke="#c2d1df"/>
+<path d="M653 256h20v16h20v-16h20v16h20v-16h20" fill="none" stroke="#859caf" stroke-width="2"/>
+<text x="704" y="320" text-anchor="middle" class="body">ESP32-S3</text>
+<text x="704" y="347" text-anchor="middle" class="small">16 MB Flash</text>
+<text x="704" y="369" text-anchor="middle" class="small">8 MB PSRAM</text>
+<rect x="628" y="748" width="65" height="38" rx="7" fill="#dae3ec" stroke="#a7bac9"/>
+<rect x="714" y="748" width="65" height="38" rx="7" fill="#dae3ec" stroke="#a7bac9"/>
+<text x="704" y="826" text-anchor="middle" class="small">双 USB-C 端 · 向下</text>
+
+<rect x="50" y="230" width="360" height="179" rx="15" fill="#eaf3fd" stroke="#9fbfe5"/>
+<text x="72" y="262" class="section" fill="#1b62bc">ST7789 屏幕</text>
+<rect x="943" y="195" width="367" height="174" rx="15" fill="#e8f7f2" stroke="#93cbbd"/>
+<text x="968" y="258" class="section" fill="#087f6d">DX-GP22 GPS</text>
+<rect x="50" y="676" width="360" height="85" rx="15" fill="#fff1e8" stroke="#dfb497"/>
+<text x="72" y="723" class="section" fill="#983b12">外接常开按钮</text>
+<line x1="410" x2="560" y1="289" y2="289" stroke="#1b62bc"/><text x="384" y="295" text-anchor="end" class="signal" fill="#1b62bc">BL / BLK（PWM）</text>
+<line x1="410" x2="560" y1="314" y2="314" stroke="#1b62bc"/><text x="384" y="320" text-anchor="end" class="signal" fill="#1b62bc">CS</text>
+<line x1="410" x2="560" y1="339" y2="339" stroke="#1b62bc"/><text x="384" y="345" text-anchor="end" class="signal" fill="#1b62bc">DC</text>
+<line x1="410" x2="560" y1="364" y2="364" stroke="#1b62bc"/><text x="384" y="370" text-anchor="end" class="signal" fill="#1b62bc">SDA / MOSI</text>
+<line x1="410" x2="560" y1="389" y2="389" stroke="#1b62bc"/><text x="384" y="395" text-anchor="end" class="signal" fill="#1b62bc">SCL / CLK</text>
+<line x1="847" x2="943" y1="214" y2="214" stroke="#087f6d"/><text x="968" y="220" text-anchor="start" class="signal" fill="#087f6d">GND</text>
+<line x1="847" x2="943" y1="289" y2="289" stroke="#087f6d" marker-start="url(#arrow)"/><text x="968" y="295" text-anchor="start" class="signal" fill="#087f6d">TXD → ESP RX</text>
+<line x1="847" x2="943" y1="314" y2="314" stroke="#087f6d" marker-end="url(#arrow)"/><text x="968" y="320" text-anchor="start" class="signal" fill="#087f6d">RXD ← ESP TX</text>
+<line x1="847" x2="943" y1="339" y2="339" stroke="#087f6d" marker-end="url(#arrow)"/><text x="968" y="345" text-anchor="start" class="signal" fill="#087f6d">ON/OFF</text>
+<line x1="410" x2="560" y1="689" y2="689" stroke="#983b12"/><text x="384" y="695" text-anchor="end" class="signal" fill="#983b12">按键端子 1</text>
+<line x1="410" x2="560" y1="739" y2="739" stroke="#983b12"/><text x="384" y="745" text-anchor="end" class="signal" fill="#983b12">按键端子 2</text>
+<g aria-label="J1-1 3V3"><circle cx="560" cy="214" r="6" fill="#b83948"/><text x="579" y="219" text-anchor="start" class="pin" fill="#b83948">3V3</text><text x="536" y="207" text-anchor="end" class="number">01</text></g>
+<g aria-label="J1-2 3V3"><circle cx="560" cy="239" r="6" fill="#b83948"/><text x="579" y="244" text-anchor="start" class="pin" fill="#b83948">3V3</text><text x="536" y="232" text-anchor="end" class="number">02</text></g>
+<g aria-label="J1-3 RST"><circle cx="560" cy="264" r="4.2" fill="#d5dee6"/><text x="579" y="269" text-anchor="start" class="pin" fill="#687b8a">RST</text><text x="536" y="257" text-anchor="end" class="number">03</text></g>
+<g aria-label="J1-4 4"><circle cx="560" cy="289" r="6" fill="#1b62bc"/><text x="579" y="294" text-anchor="start" class="pin" fill="#1b62bc">4</text><text x="536" y="282" text-anchor="end" class="number">04</text></g>
+<g aria-label="J1-5 5"><circle cx="560" cy="314" r="6" fill="#1b62bc"/><text x="579" y="319" text-anchor="start" class="pin" fill="#1b62bc">5</text><text x="536" y="307" text-anchor="end" class="number">05</text></g>
+<g aria-label="J1-6 6"><circle cx="560" cy="339" r="6" fill="#1b62bc"/><text x="579" y="344" text-anchor="start" class="pin" fill="#1b62bc">6</text><text x="536" y="332" text-anchor="end" class="number">06</text></g>
+<g aria-label="J1-7 7"><circle cx="560" cy="364" r="6" fill="#1b62bc"/><text x="579" y="369" text-anchor="start" class="pin" fill="#1b62bc">7</text><text x="536" y="357" text-anchor="end" class="number">07</text></g>
+<g aria-label="J1-8 15"><circle cx="560" cy="389" r="6" fill="#1b62bc"/><text x="579" y="394" text-anchor="start" class="pin" fill="#1b62bc">15</text><text x="536" y="382" text-anchor="end" class="number">08</text></g>
+<g aria-label="J1-9 16"><circle cx="560" cy="414" r="4.2" fill="#d5dee6"/><text x="579" y="419" text-anchor="start" class="pin" fill="#687b8a">16</text><text x="536" y="407" text-anchor="end" class="number">09</text></g>
+<g aria-label="J1-10 17"><circle cx="560" cy="439" r="4.2" fill="#d5dee6"/><text x="579" y="444" text-anchor="start" class="pin" fill="#687b8a">17</text><text x="536" y="432" text-anchor="end" class="number">10</text></g>
+<g aria-label="J1-11 18"><circle cx="560" cy="464" r="4.2" fill="#d5dee6"/><text x="579" y="469" text-anchor="start" class="pin" fill="#687b8a">18</text><text x="536" y="457" text-anchor="end" class="number">11</text></g>
+<g aria-label="J1-12 8"><circle cx="560" cy="489" r="4.2" fill="#d5dee6"/><text x="579" y="494" text-anchor="start" class="pin" fill="#687b8a">8</text><text x="536" y="482" text-anchor="end" class="number">12</text></g>
+<g aria-label="J1-13 3"><circle cx="560" cy="514" r="4.2" fill="#d5dee6"/><text x="579" y="519" text-anchor="start" class="pin" fill="#687b8a">3</text><text x="536" y="507" text-anchor="end" class="number">13</text></g>
+<g aria-label="J1-14 46"><circle cx="560" cy="539" r="4.2" fill="#d5dee6"/><text x="579" y="544" text-anchor="start" class="pin" fill="#687b8a">46</text><text x="536" y="532" text-anchor="end" class="number">14</text></g>
+<g aria-label="J1-15 9"><circle cx="560" cy="564" r="4.2" fill="#d5dee6"/><text x="579" y="569" text-anchor="start" class="pin" fill="#687b8a">9</text><text x="536" y="557" text-anchor="end" class="number">15</text></g>
+<g aria-label="J1-16 10"><circle cx="560" cy="589" r="4.2" fill="#d5dee6"/><text x="579" y="594" text-anchor="start" class="pin" fill="#687b8a">10</text><text x="536" y="582" text-anchor="end" class="number">16</text></g>
+<g aria-label="J1-17 11"><circle cx="560" cy="614" r="4.2" fill="#d5dee6"/><text x="579" y="619" text-anchor="start" class="pin" fill="#687b8a">11</text><text x="536" y="607" text-anchor="end" class="number">17</text></g>
+<g aria-label="J1-18 12"><circle cx="560" cy="639" r="4.2" fill="#d5dee6"/><text x="579" y="644" text-anchor="start" class="pin" fill="#687b8a">12</text><text x="536" y="632" text-anchor="end" class="number">18</text></g>
+<g aria-label="J1-19 13"><circle cx="560" cy="664" r="4.2" fill="#d5dee6"/><text x="579" y="669" text-anchor="start" class="pin" fill="#687b8a">13</text><text x="536" y="657" text-anchor="end" class="number">19</text></g>
+<g aria-label="J1-20 14"><circle cx="560" cy="689" r="6" fill="#983b12"/><text x="579" y="694" text-anchor="start" class="pin" fill="#983b12">14</text><text x="536" y="682" text-anchor="end" class="number">20</text></g>
+<g aria-label="J1-21 5Vin"><circle cx="560" cy="714" r="6" fill="#b83948"/><text x="579" y="719" text-anchor="start" class="pin" fill="#b83948">5Vin</text><text x="536" y="707" text-anchor="end" class="number">21</text></g>
+<g aria-label="J1-22 GND"><circle cx="560" cy="739" r="6" fill="#983b12"/><text x="579" y="744" text-anchor="start" class="pin" fill="#983b12">GND</text><text x="536" y="732" text-anchor="end" class="number">22</text></g>
+<g aria-label="J2-1 GND"><circle cx="847" cy="214" r="6" fill="#087f6d"/><text x="827" y="219" text-anchor="end" class="pin" fill="#087f6d">GND</text><text x="869" y="207" text-anchor="start" class="number">01</text></g>
+<g aria-label="J2-2 TX"><circle cx="847" cy="239" r="4.2" fill="#d5dee6"/><text x="827" y="244" text-anchor="end" class="pin" fill="#687b8a">TX</text><text x="869" y="243" text-anchor="start" class="number">02</text></g>
+<g aria-label="J2-3 RX"><circle cx="847" cy="264" r="4.2" fill="#d5dee6"/><text x="827" y="269" text-anchor="end" class="pin" fill="#687b8a">RX</text><text x="869" y="268" text-anchor="start" class="number">03</text></g>
+<g aria-label="J2-4 1"><circle cx="847" cy="289" r="6" fill="#087f6d"/><text x="827" y="294" text-anchor="end" class="pin" fill="#087f6d">1</text><text x="869" y="282" text-anchor="start" class="number">04</text></g>
+<g aria-label="J2-5 2"><circle cx="847" cy="314" r="6" fill="#087f6d"/><text x="827" y="319" text-anchor="end" class="pin" fill="#087f6d">2</text><text x="869" y="307" text-anchor="start" class="number">05</text></g>
+<g aria-label="J2-6 42"><circle cx="847" cy="339" r="6" fill="#087f6d"/><text x="827" y="344" text-anchor="end" class="pin" fill="#087f6d">42</text><text x="869" y="332" text-anchor="start" class="number">06</text></g>
+<g aria-label="J2-7 41"><circle cx="847" cy="364" r="4.2" fill="#d5dee6"/><text x="827" y="369" text-anchor="end" class="pin" fill="#687b8a">41</text><text x="869" y="368" text-anchor="start" class="number">07</text></g>
+<g aria-label="J2-8 40"><circle cx="847" cy="389" r="4.2" fill="#d5dee6"/><text x="827" y="394" text-anchor="end" class="pin" fill="#687b8a">40</text><text x="869" y="393" text-anchor="start" class="number">08</text></g>
+<g aria-label="J2-9 39"><circle cx="847" cy="414" r="4.2" fill="#d5dee6"/><text x="827" y="419" text-anchor="end" class="pin" fill="#687b8a">39</text><text x="869" y="418" text-anchor="start" class="number">09</text></g>
+<g aria-label="J2-10 38"><circle cx="847" cy="439" r="4.2" fill="#d5dee6"/><text x="827" y="444" text-anchor="end" class="pin" fill="#687b8a">38</text><text x="869" y="443" text-anchor="start" class="number">10</text></g>
+<g aria-label="J2-11 37"><circle cx="847" cy="464" r="4.2" fill="#d5dee6"/><text x="827" y="469" text-anchor="end" class="pin" fill="#687b8a">37</text><text x="869" y="468" text-anchor="start" class="number">11</text></g>
+<g aria-label="J2-12 36"><circle cx="847" cy="489" r="4.2" fill="#d5dee6"/><text x="827" y="494" text-anchor="end" class="pin" fill="#687b8a">36</text><text x="869" y="493" text-anchor="start" class="number">12</text></g>
+<g aria-label="J2-13 35"><circle cx="847" cy="514" r="4.2" fill="#d5dee6"/><text x="827" y="519" text-anchor="end" class="pin" fill="#687b8a">35</text><text x="869" y="518" text-anchor="start" class="number">13</text></g>
+<g aria-label="J2-14 0"><circle cx="847" cy="539" r="4.2" fill="#d5dee6"/><text x="827" y="544" text-anchor="end" class="pin" fill="#687b8a">0</text><text x="869" y="543" text-anchor="start" class="number">14</text></g>
+<g aria-label="J2-15 45"><circle cx="847" cy="564" r="4.2" fill="#d5dee6"/><text x="827" y="569" text-anchor="end" class="pin" fill="#687b8a">45</text><text x="869" y="568" text-anchor="start" class="number">15</text></g>
+<g aria-label="J2-16 48"><circle cx="847" cy="589" r="4.2" fill="#d5dee6"/><text x="827" y="594" text-anchor="end" class="pin" fill="#687b8a">48</text><text x="869" y="593" text-anchor="start" class="number">16</text></g>
+<g aria-label="J2-17 47"><circle cx="847" cy="614" r="4.2" fill="#d5dee6"/><text x="827" y="619" text-anchor="end" class="pin" fill="#687b8a">47</text><text x="869" y="618" text-anchor="start" class="number">17</text></g>
+<g aria-label="J2-18 21"><circle cx="847" cy="639" r="4.2" fill="#d5dee6"/><text x="827" y="644" text-anchor="end" class="pin" fill="#687b8a">21</text><text x="869" y="643" text-anchor="start" class="number">18</text></g>
+<g aria-label="J2-19 20"><circle cx="847" cy="664" r="4.2" fill="#d5dee6"/><text x="827" y="669" text-anchor="end" class="pin" fill="#687b8a">20</text><text x="869" y="668" text-anchor="start" class="number">19</text></g>
+<g aria-label="J2-20 19"><circle cx="847" cy="689" r="4.2" fill="#d5dee6"/><text x="827" y="694" text-anchor="end" class="pin" fill="#687b8a">19</text><text x="869" y="693" text-anchor="start" class="number">20</text></g>
+<g aria-label="J2-21 GND"><circle cx="847" cy="714" r="4.2" fill="#d5dee6"/><text x="827" y="719" text-anchor="end" class="pin" fill="#687b8a">GND</text><text x="869" y="718" text-anchor="start" class="number">21</text></g>
+<g aria-label="J2-22 GND"><circle cx="847" cy="739" r="4.2" fill="#d5dee6"/><text x="827" y="744" text-anchor="end" class="pin" fill="#687b8a">GND</text><text x="869" y="743" text-anchor="start" class="number">22</text></g>
+
+<g aria-label="三对屏幕双绞线。第一对 SCL 和 GND，第二对 SDA 和 DC，第三对 CS 和 BL。">
+ <rect x="50" y="424" width="360" height="232" rx="15" fill="#fff" stroke="#9fbfe5"/>
+ <text x="72" y="456" class="section" fill="#1b62bc">三对屏幕双绞线</text>
+ <text x="72" y="488" class="small">第 1 对</text>
+ <text x="147" y="488" class="signal" fill="#1b62bc">SCL（J1-8）＋ GND（J1-22）</text>
+ <text x="72" y="522" class="small">第 2 对</text>
+ <text x="147" y="522" class="signal" fill="#1b62bc">SDA（J1-7）＋ DC（J1-6）</text>
+ <text x="72" y="556" class="small">第 3 对</text>
+ <text x="147" y="556" class="signal" fill="#1b62bc">CS（J1-5）＋ BL（J1-4）</text>
+ <path d="M72 573H388" stroke="#d5dfe8"/>
+ <text x="72" y="599" class="small">第 1 对的地线两端都接 GND，</text>
+ <text x="72" y="623" class="small">与独立供电地线并接在相同的两端。</text>
+</g>
+
+<rect x="943" y="402" width="367" height="123" rx="16" fill="#fff" stroke="#c7d6e3"/>
+<text x="966" y="441" class="section" fill="#1d3852">供电与共地</text>
+<text x="966" y="474" class="body">屏幕接 3.3 V，GPS 按模块选择电源。</text>
+<text x="966" y="501" class="small">屏幕和按钮接 J1-22，GPS 接 J2-1。</text>
+<rect x="943" y="553" width="367" height="194" rx="16" fill="#fff" stroke="#c7d6e3"/>
+<text x="966" y="591" class="section" fill="#1d3852">VS Code 烧录</text>
+<text x="966" y="628" class="body">ESP-IDF 6.0.2 · esp32s3-16m</text>
+<text x="966" y="662" class="body">USB 数据线接 CH343 串口一侧。</text>
+<text x="966" y="695" class="body">在扩展中选择识别到的 CH343 COM 口。</text>
+<path d="M50 854H1310" stroke="#d5dfe8"/>
+<text x="50" y="896" class="section" fill="#1d3852">电源接线</text>
+<text x="179" y="896" class="desc">屏幕按左图接线，GPS 按手上的模块选择中间或右边的一种接法。</text>
+
+<g aria-label="屏幕供电，J1-1 接 VCC，屏幕端 VCC 接可选的 RES，J1-22 接两根并联地线">
+ <rect x="50" y="921" width="404" height="285" rx="16" fill="#fff" stroke="#c7d6e3"/>
+ <text x="73" y="960" class="section" fill="#1b62bc">ST7789 屏幕</text>
+ <text x="73" y="1007" class="small">开发板</text>
+ <text x="430" y="1007" class="small" text-anchor="end">屏幕</text>
+ <text x="73" y="1040" class="signal" fill="#b83948">J1-1 · 3V3</text>
+ <text x="430" y="1040" class="signal" fill="#b83948" text-anchor="end">VCC</text>
+ <path d="M172 1034H328M252 1034v37h40" stroke="#b83948" stroke-width="2.5" fill="none"/>
+ <circle cx="252" cy="1034" r="4" fill="#b83948"/>
+ <text x="430" y="1077" class="small" text-anchor="end">RES / RST（若有）</text>
+ <text x="73" y="1123" class="signal" fill="#273f54">J1-22 · GND</text>
+ <path d="M183 1117H328" stroke="#273f54" stroke-width="2.5" fill="none"/>
+ <text x="430" y="1123" class="signal" fill="#273f54" text-anchor="end">GND</text>
+ <path d="M183 1117h16v20h114v-20h15" stroke="#273f54" stroke-width="2" fill="none"/>
+ <circle cx="199" cy="1117" r="3.4" fill="#273f54"/>
+ <circle cx="313" cy="1117" r="3.4" fill="#273f54"/>
+ <text x="73" y="1169" class="small">下线为 SCL 配对地线，上线为供电地线。</text>
+ <text x="73" y="1192" class="small">屏幕若有 RES / RST，在屏幕端接 VCC。</text>
+</g>
+
+<g aria-label="GPS 底板供电，稳压 5 V 接 VDD，负极与开发板和 GPS 共地">
+ <rect x="478" y="921" width="404" height="285" rx="16" fill="#fff" stroke="#c7d6e3"/>
+ <text x="501" y="960" class="section" fill="#087f6d">DX-GP22 带底板</text>
+ <text x="501" y="1007" class="small">稳压 5V 电源</text>
+ <text x="858" y="1007" class="small" text-anchor="end">GPS</text>
+ <text x="501" y="1040" class="signal" fill="#b83948">5V 正极</text>
+ <path d="M593 1034H756" stroke="#b83948" stroke-width="2.5" fill="none"/>
+ <text x="858" y="1040" class="signal" fill="#b83948" text-anchor="end">VDD</text>
+ <text x="501" y="1083" class="signal" fill="#273f54">电源负极</text>
+ <path d="M597 1077H756M678 1077v30h78" stroke="#273f54" stroke-width="2.5" fill="none"/>
+ <circle cx="678" cy="1077" r="4" fill="#273f54"/>
+ <text x="858" y="1083" class="signal" fill="#273f54" text-anchor="end">GND</text>
+ <text x="858" y="1113" class="small" text-anchor="end">J2-1 · GND</text>
+ <text x="501" y="1154" class="small">也可用 J1-21（5Vin）给 VDD 供电。</text>
+ <text x="501" y="1178" class="small">先实测该针在 USB 供电时确有约 5V。</text>
+</g>
+
+<g aria-label="GPS 裸模块供电，J1-2 接 VCC，J2-1 接地">
+ <rect x="906" y="921" width="404" height="285" rx="16" fill="#fff" stroke="#c7d6e3"/>
+ <text x="929" y="960" class="section" fill="#087f6d">DX-GP22 裸模块</text>
+ <text x="929" y="1007" class="small">开发板</text>
+ <text x="1286" y="1007" class="small" text-anchor="end">GPS</text>
+ <text x="929" y="1040" class="signal" fill="#b83948">J1-2 · 3V3</text>
+ <path d="M1028 1034H1184" stroke="#b83948" stroke-width="2.5" fill="none"/>
+ <text x="1286" y="1040" class="signal" fill="#b83948" text-anchor="end">VCC</text>
+ <text x="929" y="1083" class="signal" fill="#273f54">J2-1 · GND</text>
+ <path d="M1039 1077H1184" stroke="#273f54" stroke-width="2.5" fill="none"/>
+ <text x="1286" y="1083" class="signal" fill="#273f54" text-anchor="end">GND</text>
+</g>
+
+<path d="M50 1237H1310" stroke="#d5dfe8"/>
+<text x="50" y="1267" class="small">换线前先断电。GPS 串口使用 3.3 V 逻辑。GPIO4 现接背光 BL。GPS TXD 接右侧 J2-4（GPIO1）。</text>
+</svg>

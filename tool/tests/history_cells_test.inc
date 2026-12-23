@@ -86,7 +86,13 @@ int main() {
     nvs_set_u32(1,kUploadCursorKey,1);nvs_commit(1);
     vQueueDeleteWithCaps(record_queue);record_queue=nullptr;auto settings=upload_settings;
     assert(bms_history_init(settings)==ESP_OK&&next_sequence==2&&upload_cursor==1);
-    queue_sample(3000);drain();assert(next_sequence==173&&upload_cursor==1);
+    const int notifications_before = fake::notifications;
+    queue_sample(3000);
+    assert(fake::notifications == notifications_before + 1);
+    bms_history_begin_upload_window();
+    assert(fake::notifications == notifications_before + 2);
+    bms_history_end_upload_window();
+    drain();assert(next_sequence==173&&upload_cursor==1);
     assert(std::equal(original.begin(),original.end(),fake::flash.begin()+partition->address));
     upload_all();text=uploaded_text();assert(occurrences(text,"gogo_bms,device=")==2);
     assert(occurrences(text,"gogo_bms_cells,device=")==1&&dropped_records==0);

@@ -1,6 +1,10 @@
 #include "bambu_cloud.h"
 #include "bambu_thumbnail.h"
 
+#include "sdkconfig.h"
+#ifndef CONFIG_BOARD_MODEL
+#define CONFIG_BOARD_MODEL "ESP32-GOGO"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -28,7 +32,8 @@
 namespace {
 constexpr const char* TAG = "bambu_cloud";
 // Cloud API and MQTT protocol adapted from BambuHelper. See LICENSE.BambuHelper.
-constexpr size_t kReportLimit = 24 * 1024;
+constexpr size_t kReportLimit = 40 * 1024;
+constexpr int kPreviewTimeoutMs = 10000;
 constexpr size_t kHttpLimit = 24 * 1024;
 constexpr size_t kThumbnailPngLimit = 256 * 1024;
 constexpr size_t kThumbnailPixels = BAMBU_THUMBNAIL_SIZE * BAMBU_THUMBNAIL_SIZE;
@@ -215,7 +220,7 @@ int https_request(const char* url, const cJSON* body, const char* token, const c
                   HttpBody& buffer, int timeout_ms) {
     esp_http_client_config_t config{};
     config.url = url;
-    config.user_agent = "ESP32-GOGO/0.1.0";
+    config.user_agent = CONFIG_BOARD_MODEL "/0.1.0";
     config.crt_bundle_attach = esp_crt_bundle_attach;
     config.disable_auto_redirect = true;
     config.method = body ? HTTP_METHOD_POST : HTTP_METHOD_GET;
@@ -243,6 +248,10 @@ int https_request(const char* url, const cJSON* body, const char* token, const c
         }
     }
     const esp_err_t result = (!body || payload) ? esp_http_client_perform(client) : ESP_ERR_NO_MEM;
+    if (result != ESP_OK || buffer.overflow) {
+        ESP_LOGW(TAG, "Cloud HTTP failed: %s, body limit exceeded=%d",
+                 esp_err_to_name(result), buffer.overflow);
+    }
     const int status = result == ESP_OK && !buffer.overflow ?
                        esp_http_client_get_status_code(client) : 0;
     esp_http_client_cleanup(client);
@@ -443,7 +452,11 @@ void receive_report(esp_mqtt_event_handle_t event) {
         clear_assembly();
         if (!event->topic || event->topic_len != std::strlen(report_topic) ||
             std::memcmp(event->topic, report_topic, event->topic_len) ||
-            event->total_data_len <= 0 || event->total_data_len > kReportLimit) return;
+            event->total_data_len <= 0) return;
+        if (static_cast<size_t>(event->total_data_len) > kReportLimit) {
+            ESP_LOGW(TAG, "Printer report exceeds limit: %d bytes", event->total_data_len);
+            return;
+        }
         assembling.size = event->total_data_len;
         assembling.bytes = static_cast<char*>(
             heap_caps_malloc(assembling.size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -650,23 +663,22 @@ void decode_cloud_task(const cJSON* print, BambuState& next, bool new_job) {
         next.cloud_plate = 0;
     }
     const auto* task = field(print, "task_id");
-    const auto* subtask = field(print, "subtask_id");
-    const char* task_text = cJSON_GetStringValue(task);
-    const bool unknown = (task_text && !std::strcmp(task_text, "0")) ||
-                         (cJSON_IsNumber(task) && task->valuedouble == 0);
-    if (subtask && (unknown || (!task && !next.cloud_task[0]))) task = subtask;
+    // The plate endpoint is keyed by task_id. subtask_id identifies a
+    // subtask and may be present in reports that omit the cloud task ID.
     char numeric_id[sizeof(next.cloud_task)]{};
     const char* id = cJSON_GetStringValue(task);
-    if (cJSON_IsNumber(task) && task->valuedouble >= 0 && task->valuedouble <= 9007199254740991.0) {
+    if (cJSON_IsNumber(task) && task->valuedouble >= 1 && task->valuedouble <= 9007199254740991.0 &&
+        std::floor(task->valuedouble) == task->valuedouble) {
         std::snprintf(numeric_id, sizeof(numeric_id), "%.0f", task->valuedouble);
         id = numeric_id;
     }
     if (id && std::strcmp(id, next.cloud_task)) {
-        if (next.cloud_task[0]) next.cloud_plate = 0;
         const size_t length = std::strlen(id);
         if (length && length < sizeof(next.cloud_task) && std::strspn(id, "0123456789") == length &&
-            std::strspn(id, "0") != length) strlcpy(next.cloud_task, id, sizeof(next.cloud_task));
-        else next.cloud_task[0] = 0;
+            std::strspn(id, "0") != length) {
+            if (next.cloud_task[0]) next.cloud_plate = 0;
+            strlcpy(next.cloud_task, id, sizeof(next.cloud_task));
+        }
     }
     integer(print, "plate_idx", next.cloud_plate, 1, 999);
     if (!next.cloud_plate) {
@@ -825,6 +837,7 @@ void update_mqtt(uint32_t now) {
     if (!mqtt_subscribed) return;
     if (!last_snapshot_ms || now - last_snapshot_ms >= 1500) {
         const bool forced = refresh.exchange(false);
+        if (forced) thumbnail_request.attempts = 0;
         const bool lost = packet_lost.exchange(false);
         if (!last_snapshot_ms || forced || lost || now - last_snapshot_ms >= kSnapshotInterval)
             request_snapshot(now);
@@ -874,14 +887,17 @@ ThumbnailResult fetch_thumbnail(uint16_t* pixels) {
     std::snprintf(path, sizeof(path), "/v1/iot-service/api/user/task/%s", thumbnail_request.task);
     int status;
     const auto metadata = cloud_request(account->china, false, path, nullptr,
-                                        account->token, status, 32768, 4500);
+                                        account->token, status, 32768, kPreviewTimeoutMs);
     if (!metadata) {
         if (status == 200) ESP_LOGW(TAG, "Thumbnail task response is not valid JSON");
         else ESP_LOGW(TAG, "Thumbnail task lookup failed (HTTP %d)", status);
         return ThumbnailResult::TASK_REQUEST;
     }
     const auto* url = plate_thumbnail_url(metadata.get(), thumbnail_request.plate);
-    if (!*url) return ThumbnailResult::MISSING_URL;
+    if (!*url) {
+        ESP_LOGW(TAG, "Preview URL missing for plate=%d", thumbnail_request.plate);
+        return ThumbnailResult::MISSING_URL;
+    }
     if (!thumbnail_url_allowed(url)) return ThumbnailResult::SOURCE;
     if (!active) return ThumbnailResult::PENDING;
     std::unique_ptr<char, decltype(&heap_caps_free)> data(
@@ -890,12 +906,13 @@ ThumbnailResult fetch_thumbnail(uint16_t* pixels) {
     if (!data) return ThumbnailResult::MEMORY;
     HttpBody png{data.get(), kThumbnailPngLimit};
     // The signed storage URL carries its own authorization. Keep the account token on the API host.
-    status = https_request(url, nullptr, nullptr, "image/png", png, 4500);
+    status = https_request(url, nullptr, nullptr, "image/png", png, kPreviewTimeoutMs);
     if (status != 200) {
         ESP_LOGW(TAG, "Thumbnail download failed (HTTP %d, overflow %d)", status, png.overflow);
         return ThumbnailResult::DOWNLOAD;
     }
     if (!active) return ThumbnailResult::PENDING;
+    ESP_LOGI(TAG, "Preview PNG received: %zu bytes", png.used);
     return bambu_decode_thumbnail(data.get(), png.used, pixels) ?
                ThumbnailResult::READY : ThumbnailResult::FORMAT;
 }
@@ -979,7 +996,7 @@ void run(void*) {
         update_mqtt(now);
         drain_reports(now);
         update_thumbnail(now);
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+        ulTaskNotifyTake(pdTRUE, active ? pdMS_TO_TICKS(250) : portMAX_DELAY);
     }
 }
 }  // namespace
@@ -1040,9 +1057,10 @@ esp_err_t bambu_cloud_init() {
 }
 
 void bambu_cloud_set_active(bool enabled) {
-    if (active.exchange(enabled) != enabled)
+    if (active.exchange(enabled) != enabled) {
         ESP_LOGI(TAG, "Printer app %s", enabled ? "opened" : "closed");
-    wake();
+        wake();
+    }
 }
 void bambu_cloud_refresh() { refresh = true; wake(); }
 uint32_t bambu_cloud_revision() { return revision.load(); }

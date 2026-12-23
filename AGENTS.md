@@ -10,9 +10,11 @@
 
 ## 本机协作记忆：构建与配置（重要）
 
-- 维护两套用户可切换构建：8MB 为 `sdkconfig` + `partitions.csv` + `build/`，16MB 为 `sdkconfig.16m` + `partitions_16m.csv` + `build-16m/`。使用 CMake presets 或对应 `-B` 目录构建，不能混用。
-- 后续固件构建/验证只构建 16MB，即 `esp32s3-16m`、`sdkconfig.16m` 和 `build-16m/`，以节省时间；不因分区、存储或公共源码改动自动补验 8MB。8MB 配置和兼容性继续保留，只有用户明确要求时才构建/验证 8MB。
-- `sdkconfig`、`sdkconfig.16m` 和 `sdkconfig.old` 是本机软件/板卡设置，不是普通源码。除非用户明确要求，**不要修改它们、Flash 容量或分区表**。8MB 镜像刷到 16MB 板出现 `spi_flash` 容量警告是预期现象；要消除它请切换 16MB 构建，不要篡改 8MB 配置。
+- 两代硬件已合并为同一工程，用板型选项区分：`components/board/Kconfig` 的 `BOARD_VARIANT`（`CONFIG_BOARD_VARIANT_GOGO` 一代带相机 / `CONFIG_BOARD_VARIANT_GOGO2` 二代无相机），默认值写在仓库根目录的 `sdkconfig.board-gogo.defaults` 与 `sdkconfig.board-gogo2.defaults`，由各 CMake preset 通过 `SDKCONFIG_DEFAULTS` 叠加。`components/board/include/board_config.h` 按该宏选择引脚。
+- 维护三套用户可切换构建：二代 16MB 为 `esp32s3-gogo2-16m`（默认，`build-gogo2-16m/` + `sdkconfig.gogo2.16m`）；一代 16MB 为 `esp32s3-gogo-16m`（`build-gogo-16m/` + `sdkconfig.gogo.16m`，含 OV5640 相机）；一代 8MB 兼容为 `esp32s3-gogo-8m`（`build-gogo-8m/` + `sdkconfig.gogo`）。使用 CMake presets 或对应 `-B` 目录构建，不能混用。
+- 后续固件构建/验证默认只构建 16MB 的 `esp32s3-gogo2-16m`，以节省时间；只改一代引脚、相机或相机页面时必须补建 `esp32s3-gogo-16m`。不因分区、存储或公共源码改动自动补验 8MB。8MB 配置和兼容性继续保留，只有用户明确要求时才构建/验证 8MB。
+- `sdkconfig.*`、`sdkconfig.old` 是本机软件/板卡设置，不是普通源码，已被 `.gitignore` 忽略；`sdkconfig.board-gogo*.defaults` 是仓库内的板型默认项，可以提交。除非用户明确要求，**不要修改本机 sdkconfig、Flash 容量或分区表**。8MB 镜像刷到 16MB 板出现 `spi_flash` 容量警告是预期现象；要消除它请切换 16MB 构建，不要篡改 8MB 配置。
+- 新增板型相关代码必须用 `#if CONFIG_BOARD_VARIANT_GOGO` / `#if CONFIG_BOARD_VARIANT_GOGO2`（或 `CONFIG_BOARD_MODEL`、`CONFIG_BOARD_AP_PREFIX`）分支，不要假设只有一种硬件；相机组件通过 `components/camera/CMakeLists.txt` 按 `CONFIG_BOARD_VARIANT_GOGO` 决定是否加入 `camera_app.cpp`（`REQUIRES` 必须保持无条件，避免 ESP-IDF 首次配置的 early expansion 丢失依赖），相机页面与注册项只在一代固件中出现。
 - 先在 ESP-IDF PowerShell 环境导出 IDF；常用命令见 README。改 C/C++ 后可用 `app-flash`，但改分区/Flash 容量必须完整 `flash`。
 - `.vscode/settings.json` 中的 IDF 安装路径、构建目录和 COM 口都属于机器本地状态。迁移电脑/目录后应按 README 重新选择环境，不能把旧绝对路径当作项目事实。
 - 提交前不要提交 `build*/`、生成的 LittleFS 内容、设备日志、NVS 导出的凭据或真实 Wi-Fi/NAS/InfluxDB 密钥。
@@ -20,8 +22,8 @@
 ## 关键硬件与兼容性约束
 
 - 板级 GPIO 的唯一事实来源是 `components/board/include/board_config.h`；接线说明须同步 README。
-- GPS TX 使用 GPIO48。ESP-IDF 的 `uart_set_pin` 可能报告 GPIO48 reserved/unusable，但仍会完成 UART matrix 路由；这是已确认的良性警告。**保留** `BOARD_GPS_TX` 和 TX 路由，否则 PCAS 波特率/刷新率命令会失效。
-- GPIO41 是 DX-GP22 的低有效 ON/OFF 控制，不等同于切断 VDD。不能仅凭拉低 GPIO41 就断言 GPS 每次都是冷启动；热/冷启动还取决于模块 VBAT、RTC 与备份域的实际供电。
+- 一代 GPS TX 使用 GPIO48。ESP-IDF 的 `uart_set_pin` 可能报告 GPIO48 reserved/unusable，但仍会完成 UART matrix 路由；这是已确认的良性警告。**保留** `BOARD_GPS_TX` 和 TX 路由，否则 PCAS 波特率/刷新率命令会失效。二代 GPS TX 为 GPIO2、RX 为 GPIO1、EN 为 GPIO42，按键为 RTC GPIO14；一代按键为 GPIO21、EN 为 GPIO41。
+- `BOARD_GPS_EN`（一代 GPIO41、二代 GPIO42）是 DX-GP22 的低有效 ON/OFF 控制，不等同于切断 VDD。不能仅凭拉低它就断言 GPS 每次都是冷启动；热/冷启动还取决于模块 VBAT、RTC 与备份域的实际供电。
 - NVS 命名空间 `bmsmon` 与既有键需要向后兼容；设置结构变更须升级/处理 `cfgVer`，不得破坏已有 Wi-Fi、管理账号、NAS 或历史上传配置。
 - Web 管理台定位为可信家庭 LAN 内的 HTTP + Basic Auth。不得把真实凭据写入源码、文档或测试；身份字段改名时要给出旧 NVS/浏览器缓存的迁移说明。
 
@@ -54,7 +56,7 @@
 - 崩溃日志若提示设备与本机 ELF 的 SHA 不匹配，自动解析的函数名/行号不可信，不能据此认定具体崩溃调用点。需匹配固件产物或将该不确定性明确写入结论。
 - 首页启动器关闭时长按进入降雨概率页；在降雨页双击回到时钟天气首页。启动器打开时长按进入选中应用；首页双击只收起启动器。仪表长按切换BMS，GPS保持运行。
 - 当前 OV5640 相机要求 JPEG 帧缓冲在 PSRAM、帧大小 131072，并关闭直接 Camera PSRAM DMA；直接 DMA 曾造成 JPEG EOI 丢失。不要在未做实机长测时恢复其他 sensor driver 或改变这组设置。
-- 先执行与改动匹配的最小验证：IDF build；GPS 修改运行 `tool/tests/gps_navigation_test.cpp`；网络修改运行 `tool/tests/run_network_test.py`。实机行为（GPS、BLE、Wi-Fi 共存、功耗、相机）必须明确标为待上板验证，不能以编译通过替代。
+- 先执行与改动匹配的最小验证：IDF build（默认 `esp32s3-gogo2-16m`，涉及一代/相机时加 `esp32s3-gogo-16m`）；GPS 修改运行 `tool/tests/gps_navigation_test.cpp`；网络修改运行 `tool/tests/run_network_test.py`。实机行为（GPS、BLE、Wi-Fi 共存、功耗、相机）必须明确标为待上板验证，不能以编译通过替代。
 - 若受限环境使 Xtensa 链接不可用，可从 `build-check/compile_commands.json` 提取 flags 对相关 C++ 文件做 `-fsyntax-only`；报告该局限，不要声称完成整机构建。
 
 ## 协作方式

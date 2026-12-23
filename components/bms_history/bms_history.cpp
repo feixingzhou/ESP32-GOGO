@@ -121,6 +121,7 @@ static_assert(sizeof(SectorHeader) + kRecordsPerSector * sizeof(HistoryRecord) =
 const esp_partition_t* partition;
 nvs_handle_t history_nvs_handle;
 QueueHandle_t record_queue;
+TaskHandle_t history_worker;
 StaticSemaphore_t settings_lock_storage;
 SemaphoreHandle_t settings_lock;
 Settings upload_settings;
@@ -767,8 +768,11 @@ bool upload_batch() {
 void history_task(void*) {
     bool was_connected = false;
     for (;;) {
+        // An open window still polls connectivity and retry deadlines. Outside
+        // the window, only a queued sample or a newly opened window wakes us.
+        ulTaskNotifyTake(pdTRUE, upload_window ? pdMS_TO_TICKS(100) : portMAX_DELAY);
         PendingRecord pending = {};
-        if (xQueueReceive(record_queue, &pending, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (xQueueReceive(record_queue, &pending, 0) == pdTRUE) {
             do {
                 record_busy = true;
                 const esp_err_t queued_result = append_pending_record(pending);
@@ -995,7 +999,7 @@ esp_err_t bms_history_init(const Settings& settings) {
     record_queue = xQueueCreateWithCaps(64, sizeof(PendingRecord), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!record_queue) return ESP_ERR_NO_MEM;
     if (xTaskCreate(history_task, "bms_history", kHistoryTaskStackBytes,
-                    nullptr, 5, nullptr) !=
+                    nullptr, 5, &history_worker) !=
         pdPASS) {
         vQueueDeleteWithCaps(record_queue);
         record_queue = nullptr;
@@ -1049,7 +1053,10 @@ bool bms_history_record(const BmsData& data, const uint8_t address[6],
     record.cell_diff_mv = static_cast<uint16_t>(std::clamp<long>(
         std::lround(data.cell_diff_mv), 0, UINT16_MAX));
     inflight_records.fetch_add(1);
-    if (xQueueSend(record_queue, &pending, 0) == pdTRUE) return true;
+    if (xQueueSend(record_queue, &pending, 0) == pdTRUE) {
+        xTaskNotifyGive(history_worker);
+        return true;
+    }
     inflight_records.fetch_sub(1);
     dropped_records.fetch_add(1);
     ESP_LOGW(TAG, "record queue full; sample dropped");
@@ -1060,6 +1067,7 @@ void bms_history_begin_upload_window() {
     upload_failed = false;
     next_connect_retry_ms = 0;
     upload_window = true;
+    if (history_worker) xTaskNotifyGive(history_worker);
 }
 
 void bms_history_end_upload_window() {

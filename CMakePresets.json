@@ -6,15 +6,15 @@
   },
   "configurePresets": [
     {
-      "name": "esp32s3-16m",
-      "displayName": "ESP32-S3 - 16MB (Default)",
-      "description": "Default: 4 MiB application, 6 MiB BMS history and 5.875 MiB LittleFS",
+      "name": "esp32s3-gogo2-16m",
+      "displayName": "ESP32-GOGO2 · 16MB (Default)",
+      "description": "二代配置：4 MiB APP、6 MiB BMS 历史、5.875 MiB LittleFS；无相机",
       "generator": "Ninja",
-      "binaryDir": "build-16m",
+      "binaryDir": "build-gogo2-16m",
       "cacheVariables": {
         "IDF_TARGET": "esp32s3",
-        "SDKCONFIG": "${sourceDir}/sdkconfig.16m",
-        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.defaults.16m"
+        "SDKCONFIG": "${sourceDir}/sdkconfig.gogo2.16m",
+        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.defaults.16m;sdkconfig.board-gogo2.defaults"
       },
       "vendor": {
         "espressif/vscode-esp-idf": {
@@ -33,14 +33,42 @@
       }
     },
     {
-      "name": "esp32s3-8m",
-      "displayName": "ESP32-S3 · 8MB",
-      "description": "2.5 MiB application, 2 MiB BMS history and 3.375 MiB LittleFS",
+      "name": "esp32s3-gogo-16m",
+      "displayName": "ESP32-GOGO · 16MB",
+      "description": "一代配置：4 MiB APP、6 MiB BMS 历史、5.875 MiB LittleFS；含相机",
       "generator": "Ninja",
-      "binaryDir": "build-8m",
+      "binaryDir": "build-gogo-16m",
       "cacheVariables": {
         "IDF_TARGET": "esp32s3",
-        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults"
+        "SDKCONFIG": "${sourceDir}/sdkconfig.gogo.16m",
+        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.defaults.16m;sdkconfig.board-gogo.defaults"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "flashBaudRate",
+              "value": "2000000"
+            },
+            {
+              "type": "monitorBaudRate",
+              "value": "115200"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "esp32s3-gogo-8m",
+      "displayName": "ESP32-GOGO · 8MB (兼容)",
+      "description": "一代 8MB 兼容配置：2.5 MiB APP、2 MiB BMS 历史、3.375 MiB LittleFS",
+      "generator": "Ninja",
+      "binaryDir": "build-gogo-8m",
+      "cacheVariables": {
+        "IDF_TARGET": "esp32s3",
+        "SDKCONFIG": "${sourceDir}/sdkconfig.gogo",
+        "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.board-gogo.defaults"
       },
       "vendor": {
         "espressif/vscode-esp-idf": {
@@ -61,12 +89,16 @@
   ],
   "buildPresets": [
     {
-      "name": "esp32s3-16m-build",
-      "configurePreset": "esp32s3-16m"
+      "name": "esp32s3-gogo2-16m-build",
+      "configurePreset": "esp32s3-gogo2-16m"
     },
     {
-      "name": "esp32s3-8m-build",
-      "configurePreset": "esp32s3-8m"
+      "name": "esp32s3-gogo-16m-build",
+      "configurePreset": "esp32s3-gogo-16m"
+    },
+    {
+      "name": "esp32s3-gogo-8m-build",
+      "configurePreset": "esp32s3-gogo-8m"
     }
   ]
 }

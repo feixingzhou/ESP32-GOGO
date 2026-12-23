@@ -311,7 +311,8 @@ void worker(void*) {
                 next.configured = configured(current);
                 publish(next);
             }
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kIdlePollMs));
+            // While active, Wi-Fi and DNS readiness can change without a notification.
+            ulTaskNotifyTake(pdTRUE, active ? pdMS_TO_TICKS(kIdlePollMs) : portMAX_DELAY);
             continue;
         }
 
