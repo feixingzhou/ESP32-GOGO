@@ -24,8 +24,6 @@ constexpr const char* TAG = "camera";
 // are deliberately kept separate from the LCD, GPS and button mappings.
 constexpr size_t kSensorPreviewWidth = 320;
 constexpr size_t kSensorPreviewHeight = 240;
-constexpr size_t kPortraitPreviewWidth = 240;
-constexpr size_t kPortraitPreviewHeight = 320;
 constexpr size_t kPreviewBufferBytes =
     kSensorPreviewWidth * kSensorPreviewHeight * sizeof(uint16_t);
 constexpr size_t kJpegWorkingBufferBytes = 4096;
@@ -44,7 +42,7 @@ struct CameraRuntime {
     volatile bool running = false;
     bool initialized = false;
     uint16_t* decoded_pixels = nullptr;
-    uint16_t* portrait_pixels = nullptr;
+    uint16_t* display_pixels = nullptr;
     uint8_t* jpeg_working_buffer = nullptr;
 };
 
@@ -141,28 +139,28 @@ esp_err_t allocate_preview_buffers() {
     // loop operate on PSRAM without internal bounce buffers.
     runtime.decoded_pixels = static_cast<uint16_t*>(heap_caps_aligned_alloc(
         64, kPreviewBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    runtime.portrait_pixels = static_cast<uint16_t*>(heap_caps_aligned_alloc(
+    runtime.display_pixels = static_cast<uint16_t*>(heap_caps_aligned_alloc(
         64, kPreviewBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     runtime.jpeg_working_buffer = static_cast<uint8_t*>(heap_caps_malloc(
         kJpegWorkingBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (runtime.decoded_pixels && runtime.portrait_pixels &&
+    if (runtime.decoded_pixels && runtime.display_pixels &&
         runtime.jpeg_working_buffer) return ESP_OK;
 
     heap_caps_free(runtime.decoded_pixels);
-    heap_caps_free(runtime.portrait_pixels);
+    heap_caps_free(runtime.display_pixels);
     heap_caps_free(runtime.jpeg_working_buffer);
     runtime.decoded_pixels = nullptr;
-    runtime.portrait_pixels = nullptr;
+    runtime.display_pixels = nullptr;
     runtime.jpeg_working_buffer = nullptr;
     return ESP_ERR_NO_MEM;
 }
 
 void free_preview_buffers() {
     heap_caps_free(runtime.decoded_pixels);
-    heap_caps_free(runtime.portrait_pixels);
+    heap_caps_free(runtime.display_pixels);
     heap_caps_free(runtime.jpeg_working_buffer);
     runtime.decoded_pixels = nullptr;
-    runtime.portrait_pixels = nullptr;
+    runtime.display_pixels = nullptr;
     runtime.jpeg_working_buffer = nullptr;
 }
 
@@ -180,7 +178,7 @@ void rotate_ccw_and_swap_rgb565(const uint16_t* source, uint16_t* destination,
 }
 
 esp_err_t draw_jpeg_frame(const camera_fb_t& frame) {
-    if (!frame.buf || !runtime.decoded_pixels || !runtime.portrait_pixels ||
+    if (!frame.buf || !runtime.decoded_pixels || !runtime.display_pixels ||
         !runtime.jpeg_working_buffer || frame.format != PIXFORMAT_JPEG) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -204,15 +202,23 @@ esp_err_t draw_jpeg_frame(const camera_fb_t& frame) {
         return ESP_ERR_INVALID_SIZE;
     }
 
-    rotate_ccw_and_swap_rgb565(runtime.decoded_pixels,
-                               runtime.portrait_pixels,
-                               output.width, output.height);
-    const int portrait_width = output.height;
-    const int portrait_height = output.width;
-    const int x = (static_cast<int>(kPortraitPreviewWidth) - portrait_width) / 2;
-    const int y = (static_cast<int>(kPortraitPreviewHeight) - portrait_height) / 2;
-    return display_draw_rgb565(x, y, portrait_width, portrait_height,
-                               runtime.portrait_pixels, false);
+    const int screen_width = display_width();
+    const int screen_height = display_height();
+    const bool landscape = screen_width > screen_height;
+    if (landscape) {
+        const size_t pixels = static_cast<size_t>(output.width) * output.height;
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint16_t value = runtime.decoded_pixels[i];
+            runtime.display_pixels[i] = static_cast<uint16_t>((value << 8) | (value >> 8));
+        }
+    } else {
+        rotate_ccw_and_swap_rgb565(runtime.decoded_pixels, runtime.display_pixels,
+                                  output.width, output.height);
+    }
+    const int width = landscape ? output.width : output.height;
+    const int height = landscape ? output.height : output.width;
+    return display_draw_rgb565((screen_width - width) / 2, (screen_height - height) / 2,
+                               width, height, runtime.display_pixels, false);
 }
 
 esp_err_t restart_sensor() {

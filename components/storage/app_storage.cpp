@@ -17,7 +17,7 @@ namespace {
 constexpr const char* TAG = "storage";
 constexpr const char* kNamespace = "bmsmon";
 constexpr const char* kMountPath = "/littlefs";
-constexpr uint16_t kSettingsVersion = 9;
+constexpr uint16_t kSettingsVersion = 10;
 bool mounted;
 StaticSemaphore_t save_mutex_storage;
 SemaphoreHandle_t save_mutex;
@@ -106,7 +106,12 @@ esp_err_t app_storage_load(Settings& value) {
             loaded.bms_selected = u8;
     }
     if (nvs_get_u32(handle, "bright", &u32) == ESP_OK) loaded.brightness = std::min<uint32_t>(u32, 100);
-    if (nvs_get_i8(handle, "rot180", &i8) == ESP_OK) loaded.display_rotation_180 = i8 != 0;
+    if (version >= 10 && nvs_get_u8(handle, "scrRot", &u8) == ESP_OK &&
+        is_display_orientation(u8)) {
+        loaded.display_orientation = static_cast<DisplayOrientation>(u8);
+    } else if (nvs_get_i8(handle, "rot180", &i8) == ESP_OK && i8 != 0) {
+        loaded.display_orientation = DisplayOrientation::PORTRAIT_REVERSED;
+    }
     if (nvs_get_u8(handle, "gpsHz", &u8) == ESP_OK) loaded.gps_update_hz = u8;
     if (loaded.gps_update_hz != 1 && loaded.gps_update_hz != 2 &&
         loaded.gps_update_hz != 5 && loaded.gps_update_hz != 10) loaded.gps_update_hz = 10;
@@ -164,6 +169,7 @@ esp_err_t app_storage_load(Settings& value) {
     nvs_get_blob(handle, "locLon", &loaded.longitude, &size);
     get_string(handle, "locDistrict", loaded.district);
     if (nvs_get_i8(handle, "wxValid", &i8) == ESP_OK) loaded.weather_cache_valid = i8 != 0;
+    get_string(handle, "wxDistrict", loaded.weather_district);
     size = sizeof(loaded.weather_temperature_c);
     nvs_get_blob(handle, "wxTemp", &loaded.weather_temperature_c, &size);
     size = sizeof(loaded.weather_apparent_c);
@@ -238,7 +244,9 @@ static esp_err_t save_settings_unlocked(const Settings& value) {
     }
     SAVE(nvs_set_u8(handle, "bmsSel", value.bms_selected < APP_BMS_PROFILE_COUNT ? value.bms_selected : 0));
     SAVE(nvs_set_u32(handle, "bright", value.brightness));
-    SAVE(nvs_set_i8(handle, "rot180", value.display_rotation_180));
+    SAVE(nvs_set_u8(handle, "scrRot", static_cast<uint8_t>(value.display_orientation)));
+    SAVE(nvs_set_i8(handle, "rot180",
+                    value.display_orientation == DisplayOrientation::PORTRAIT_REVERSED));
     SAVE(nvs_set_u8(handle, "gpsHz", value.gps_update_hz));
     SAVE(set_string(handle, "wifiPass", value.wifi_admin_password));
     SAVE(set_string(handle, "admUser", value.admin_username));
@@ -284,6 +292,7 @@ static esp_err_t save_settings_unlocked(const Settings& value) {
     SAVE(nvs_set_blob(handle, "locLon", &value.longitude, sizeof(value.longitude)));
     SAVE(set_string(handle, "locDistrict", value.district));
     SAVE(nvs_set_i8(handle, "wxValid", value.weather_cache_valid));
+    SAVE(set_string(handle, "wxDistrict", value.weather_district));
     SAVE(nvs_set_blob(handle, "wxTemp", &value.weather_temperature_c, sizeof(value.weather_temperature_c)));
     SAVE(nvs_set_blob(handle, "wxFeel", &value.weather_apparent_c, sizeof(value.weather_apparent_c)));
     SAVE(nvs_set_u8(handle, "wxHum", value.weather_humidity));

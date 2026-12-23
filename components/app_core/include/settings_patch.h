@@ -12,7 +12,7 @@ inline void apply_settings_patch(Settings& merged, const Settings& base, const S
     MERGE(bms_addresses);
     MERGE(bms_selected);
     MERGE(brightness);
-    MERGE(display_rotation_180);
+    MERGE(display_orientation);
     MERGE(gps_update_hz);
     MERGE(admin_username);
     MERGE(wifi_admin_password);
@@ -28,6 +28,7 @@ inline void apply_settings_patch(Settings& merged, const Settings& base, const S
     MERGE(longitude);
     MERGE(district);
     MERGE(weather_cache_valid);
+    MERGE(weather_district);
     MERGE(weather_temperature_c);
     MERGE(weather_apparent_c);
     MERGE(weather_humidity);

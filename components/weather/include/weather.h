@@ -4,7 +4,10 @@
 #include "esp_err.h"
 
 esp_err_t weather_init(const Settings& settings);
-void weather_set_location(double latitude, double longitude, const char* district);
+void weather_set_location(bool valid, double latitude, double longitude, const char* district);
+bool weather_gps_district(double latitude, double longitude, char (&district)[64]);
+void weather_set_network_active(bool active);
+bool weather_transport_idle();
 void weather_request_refresh();
 WeatherState weather_state_copy();
 uint32_t weather_state_revision();

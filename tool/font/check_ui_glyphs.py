@@ -12,6 +12,8 @@ LVGL_UI_SOURCES = (
     ROOT / "components" / "ui" / "app_ui.cpp",
     ROOT / "components" / "ui" / "ui_clock.cpp",
     ROOT / "components" / "ui" / "ui_bms.cpp",
+    ROOT / "components" / "ui" / "ui_landscape.cpp",
+    ROOT / "components" / "ui" / "ui_bambu.cpp",
     ROOT / "main" / "main.cpp",
 )
 LVGL_FONTS = (

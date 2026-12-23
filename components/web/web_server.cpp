@@ -1,3 +1,5 @@
+#include "bambu_cloud.h"
+#include "cJSON.h"
 #include "web_server.h"
 
 #include <algorithm>
@@ -316,7 +318,7 @@ esp_err_t status_handler(httpd_req_t* request) {
     okay = okay && append_format(response, sizeof(response), response_used,
         "],\"ap\":%s,\"apSsid\":\"%s\",\"apIp\":\"%s\","
         "\"free\":%u,\"wifiEnabled\":%s,\"apEnabled\":%s,"
-        "\"bmsName\":\"%s\",\"brightness\":%u,\"rotation180\":%s,"
+        "\"bmsName\":\"%s\",\"brightness\":%u,\"rotation180\":%s,\"displayOrientation\":%u,"
         "\"sleepSec\":%u,\"screenSleepSec\":%u,\"gpsHz\":%u,"
         "\"slideshowSec\":%u,\"nasUrl\":\"%s\",\"nasUser\":\"%s\","
         "\"historyUploadEnabled\":%s,\"influxUrl\":\"%s\","
@@ -332,7 +334,8 @@ esp_err_t status_handler(httpd_req_t* request) {
         state.settings.wifi_enabled ? "true" : "false",
         state.settings.wifi_ap_enabled ? "true" : "false",
         escaped_bms_name, state.settings.brightness,
-        state.settings.display_rotation_180 ? "true" : "false",
+        state.settings.display_orientation == DisplayOrientation::PORTRAIT_REVERSED ? "true" : "false",
+        static_cast<unsigned>(state.settings.display_orientation),
         static_cast<unsigned>(state.settings.sleep_sec),
         static_cast<unsigned>(state.settings.screen_sleep_sec),
         state.settings.gps_update_hz,
@@ -571,6 +574,99 @@ esp_err_t wifi_scan_handler(httpd_req_t* request) {
     return send_result;
 }
 
+esp_err_t bambu_status_handler(httpd_req_t* request) {
+    if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
+    const auto state = bambu_cloud_portal();
+    cJSON* root = cJSON_CreateObject();
+    if (!root) return send_error(request, "503 Service Unavailable", "内存不足");
+    cJSON_AddBoolToObject(root, "china", state.china);
+    cJSON_AddBoolToObject(root, "signedIn", state.signed_in);
+    cJSON_AddBoolToObject(root, "busy", state.busy);
+    cJSON_AddBoolToObject(root, "awaitingCode", state.awaiting_code);
+    cJSON_AddBoolToObject(root, "smsCode", state.sms_code);
+    cJSON_AddStringToObject(root, "previewStatus", bambu_cloud_thumbnail_status());
+    cJSON_AddStringToObject(root, "message", state.message);
+    cJSON_AddStringToObject(root, "serial", state.serial);
+    cJSON* devices = cJSON_AddArrayToObject(root, "devices");
+    if (devices) {
+        for (unsigned i = 0; i < state.device_count; ++i) {
+            const auto& device = state.devices[i];
+            cJSON* item = cJSON_CreateObject();
+            if (!item) break;
+            cJSON_AddItemToArray(devices, item);
+            cJSON_AddStringToObject(item, "serial", device.serial);
+            cJSON_AddStringToObject(item, "name", device.name);
+            cJSON_AddStringToObject(item, "model", device.model);
+            cJSON_AddBoolToObject(item, "online", device.online);
+        }
+    }
+    char* json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) return send_error(request, "503 Service Unavailable", "内存不足");
+    httpd_resp_set_type(request, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    const auto sent = httpd_resp_sendstr(request, json);
+    cJSON_free(json);
+    return sent;
+}
+
+esp_err_t bambu_action_handler(httpd_req_t* request) {
+    if (require_basic_auth(request) != ESP_OK) return ESP_FAIL;
+    // JSON is not a simple cross-origin form request. The local server does not
+    // grant CORS, so another website cannot submit this credential action.
+    char type[48]{};
+    if (httpd_req_get_hdr_value_str(request, "Content-Type", type, sizeof(type)) != ESP_OK ||
+        std::strcmp(type, "application/json") != 0)
+        return send_error(request, "415 Unsupported Media Type", "仅接受 JSON 请求");
+    const size_t length = request->content_len;
+    if (!length || length > BAMBU_TOKEN_MAX + 256)
+        return send_error(request, "413 Payload Too Large", "请求内容过长");
+
+    char* body = static_cast<char*>(heap_caps_malloc(length + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!body) return send_error(request, "503 Service Unavailable", "内存不足");
+    size_t used = 0;
+    while (used < length) {
+        const int received = httpd_req_recv(request, body + used, length - used);
+        if (received <= 0) {
+            std::memset(body, 0, length + 1);
+            heap_caps_free(body);
+            return send_error(request, "400 Bad Request", "未收到完整请求");
+        }
+        used += received;
+    }
+    body[length] = 0;
+    cJSON* json = cJSON_ParseWithLengthOpts(body, length + 1, nullptr, true);
+    std::memset(body, 0, length + 1);
+    heap_caps_free(body);
+    const char* action = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "action"));
+    char* value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "value"));
+    const auto* region = cJSON_GetObjectItemCaseSensitive(json, "china");
+    struct ActionName { const char* name; BambuAction action; };
+    constexpr ActionName actions[]{
+        {"send", BambuAction::SEND_CODE}, {"verify", BambuAction::VERIFY},
+        {"token", BambuAction::TOKEN}, {"devices", BambuAction::DEVICES},
+        {"select", BambuAction::SELECT}, {"clear", BambuAction::CLEAR},
+    };
+    auto result = ESP_ERR_INVALID_ARG;
+    if (action && cJSON_IsBool(region)) {
+        for (const auto& item : actions) {
+            if (std::strcmp(action, item.name)) continue;
+            result = bambu_cloud_submit(item.action, cJSON_IsTrue(region), value);
+            break;
+        }
+    }
+    if (value) std::memset(value, 0, std::strlen(value));
+    cJSON_Delete(json);
+    if (result == ESP_ERR_INVALID_ARG)
+        return send_error(request, "400 Bad Request", "请检查手机号、邮箱、六位验证码或访问令牌");
+    if (result == ESP_ERR_INVALID_STATE)
+        return send_error(request, "409 Conflict", "应用不可用或正在处理另一项请求");
+    if (result != ESP_OK)
+        return send_error(request, "503 Service Unavailable", "当前无法处理请求");
+    httpd_resp_set_status(request, "202 Accepted");
+    return httpd_resp_sendstr(request, "正在处理");
+}
+
 esp_err_t wifi_settings_handler(httpd_req_t* request) {
     char form[2048] = {};
     const bool has_form = std::strcmp(request->uri, "/save") == 0 && read_form(request, form, sizeof(form));
@@ -634,8 +730,13 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
     }
     if (value_from_request("bmsName") && value[0]) strlcpy(state.settings.bms_name, value, sizeof(state.settings.bms_name));
     if (value_from_request("brightness")) state.settings.brightness = std::clamp(std::atoi(value), 25, 100);
-    if (value_from_request("displayRotation180"))
-        state.settings.display_rotation_180 = std::strcmp(value, "0") != 0;
+    if (value_from_request("displayOrientation")) {
+        if (value[0] >= '0' && value[0] <= '3' && value[1] == '\0')
+            state.settings.display_orientation = static_cast<DisplayOrientation>(value[0] - '0');
+    } else if (value_from_request("displayRotation180")) {
+        state.settings.display_orientation = std::strcmp(value, "0") != 0 ?
+            DisplayOrientation::PORTRAIT_REVERSED : DisplayOrientation::PORTRAIT;
+    }
     if (value_from_request("sleepSec")) state.settings.sleep_sec = std::max(0, std::atoi(value));
     if (value_from_request("screenSleepSec")) state.settings.screen_sleep_sec = std::max(0, std::atoi(value));
     if (value_from_request("gpsHz")) {
@@ -644,12 +745,12 @@ esp_err_t wifi_settings_handler(httpd_req_t* request) {
     }
     if (value_from_request("slideshowSec")) state.settings.slideshow_sec = std::clamp(std::atoi(value), 5, 60);
     if (value_from_request("nasUrl")) strlcpy(state.settings.nas_url, value, sizeof(state.settings.nas_url));
-    if (value_from_request("nasUser")) strlcpy(state.settings.nas_username, value, sizeof(state.settings.nas_username));
-    if (value_from_request("nasPass") && value[0]) strlcpy(state.settings.nas_password, value, sizeof(state.settings.nas_password));
     if (value_from_request("cameraEnabled")) state.settings.camera_enabled = std::strcmp(value, "0") != 0;
     if (value_from_request("cameraResolution")) state.settings.camera_resolution = std::atoi(value) == 1 ? 1 : 0;
     if (value_from_request("cameraMirror")) state.settings.camera_mirror = std::strcmp(value, "0") != 0;
     if (value_from_request("cameraFlip")) state.settings.camera_flip = std::strcmp(value, "0") != 0;
+    if (value_from_request("nasUser")) strlcpy(state.settings.nas_username, value, sizeof(state.settings.nas_username));
+    if (value_from_request("nasPass") && value[0]) strlcpy(state.settings.nas_password, value, sizeof(state.settings.nas_password));
     if (value_from_request("historyUploadEnabled"))
         state.settings.history_upload_enabled = std::strcmp(value, "0") != 0;
     if (value_from_request("influxUrl")) {
@@ -707,7 +808,11 @@ esp_err_t web_server_start() {
     // LittleFS reads temporarily disable the Flash cache. ESP-IDF requires
     // the task initiating such a read to have its stack in internal RAM, so
     // do not move the HTTP server task stack to PSRAM here.
-    config.max_uri_handlers = 20;
+    // Three server sockets plus three browser sessions leaves four of the
+    // default ten lwIP sockets for NAS, MQTT, DNS and history uploads.
+    config.max_open_sockets = 3;
+    config.lru_purge_enable = true;
+    config.max_uri_handlers = 22;
     ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "start server");
     const httpd_uri_t index = {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = nullptr};
     const httpd_uri_t status = {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = nullptr};
@@ -718,6 +823,8 @@ esp_err_t web_server_start() {
     const httpd_uri_t rename = {.uri = "/api/image/rename", .method = HTTP_POST, .handler = rename_handler, .user_ctx = nullptr};
     const httpd_uri_t wifi_scan = {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = wifi_scan_handler, .user_ctx = nullptr};
     const httpd_uri_t wifi_settings = {.uri = "/api/settings/wifi", .method = HTTP_POST, .handler = wifi_settings_handler, .user_ctx = nullptr};
+    const httpd_uri_t bambu_status = {.uri = "/api/bambu", .method = HTTP_GET, .handler = bambu_status_handler, .user_ctx = nullptr};
+    const httpd_uri_t bambu_action = {.uri = "/api/bambu", .method = HTTP_POST, .handler = bambu_action_handler, .user_ctx = nullptr};
     // Keep the old management-page endpoints working while the UI migrates to /api/.
     const httpd_uri_t legacy_status = {.uri = "/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = nullptr};
     const httpd_uri_t legacy_space = {.uri = "/space", .method = HTTP_GET, .handler = storage_handler, .user_ctx = nullptr};
@@ -736,6 +843,8 @@ esp_err_t web_server_start() {
     httpd_register_uri_handler(server, &rename);
     httpd_register_uri_handler(server, &wifi_scan);
     httpd_register_uri_handler(server, &wifi_settings);
+    httpd_register_uri_handler(server, &bambu_status);
+    httpd_register_uri_handler(server, &bambu_action);
     httpd_register_uri_handler(server, &legacy_status);
     httpd_register_uri_handler(server, &legacy_space);
     httpd_register_uri_handler(server, &legacy_list);

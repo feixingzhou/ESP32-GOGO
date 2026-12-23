@@ -15,6 +15,14 @@ struct WifiProfile {
     char password[65] = {};
 };
 
+enum class DisplayOrientation : uint8_t {
+    PORTRAIT, LANDSCAPE, PORTRAIT_REVERSED, LANDSCAPE_REVERSED
+};
+
+constexpr bool is_display_orientation(uint8_t value) {
+    return value <= static_cast<uint8_t>(DisplayOrientation::LANDSCAPE_REVERSED);
+}
+
 struct Settings {
     uint32_t sleep_sec = 300;
     uint32_t screen_sleep_sec = 60;
@@ -25,7 +33,7 @@ struct Settings {
     char bms_addresses[APP_BMS_PROFILE_COUNT][18] = {};
     uint8_t bms_selected = 0;
     uint8_t brightness = 100;
-    bool display_rotation_180 = false;
+    DisplayOrientation display_orientation = DisplayOrientation::PORTRAIT;
     uint8_t gps_update_hz = 10;
     char admin_username[32] = "admin";
     char wifi_admin_password[64] = "admin8888";
@@ -45,6 +53,7 @@ struct Settings {
     double longitude = 0.0;
     char district[64] = {};
     bool weather_cache_valid = false;
+    char weather_district[64] = {};
     float weather_temperature_c = 0.0f;
     float weather_apparent_c = 0.0f;
     uint8_t weather_humidity = 0;
@@ -169,6 +178,7 @@ enum class AppPage : uint8_t {
     CAMERA,
     SETTINGS,
     GALLERY,
+    BAMBU,
 };
 
 struct AppSnapshot {
@@ -188,6 +198,7 @@ struct AppSnapshot {
     uint32_t weather_revision = 0;
     uint32_t nas_revision = 0;
     uint8_t nas_page = 0;
+    uint8_t bambu_panel = 0;
     bool launcher_visible = false;
     bool weather_rain_visible = false;
     const char* launcher_app_name = "";

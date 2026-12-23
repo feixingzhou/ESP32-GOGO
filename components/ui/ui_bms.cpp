@@ -33,32 +33,32 @@ void pushBmsPower(float power) {
   }
 }
 
-void drawBmsChart(bool valid) {
-  if (!bmsUi.chartPixels) return;
-  fillCanvas(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H, rgb565(0, 0, 0));
+void paintBmsPower(const ChartRaster& raster, const float* history, uint8_t count, bool valid) {
+  if (!raster.pixels || !raster.object || raster.width > SCREEN_W) return;
+  fillCanvas(raster.pixels, raster.width, raster.height, rgb565(0, 0, 0));
   constexpr int plotLeft = 1;
-  constexpr int plotRight = BMS_CHART_W - 2;
+  const int plotRight = raster.width - 2;
   constexpr int plotTop = 1;
-  constexpr int plotBottom = BMS_CHART_H - 2;
-  auto mapY = [](float power) {
+  const int plotBottom = raster.height - 2;
+  auto mapY = [=](float power) {
     const float clipped = constrain(power, -1500.0f, 2200.0f);
     return plotTop + static_cast<int>(lroundf(
         (2200.0f - clipped) / 3700.0f * (plotBottom - plotTop)));
   };
   const int zeroY = mapY(0.0f);
   for (int x = plotLeft; x <= plotRight; x += 4) {
-    drawLine(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H,
+    drawLine(raster.pixels, raster.width, raster.height,
              x, zeroY, std::min(x + 1, plotRight), zeroY, rgb565(0, 40, 0));
   }
-  if (valid && bmsUi.historyCount) {
-    int16_t curve[BMS_CHART_W];
-    std::fill(curve, curve + BMS_CHART_W, static_cast<int16_t>(-1));
-    const uint8_t firstValid = BMS_HISTORY_POINTS - bmsUi.historyCount;
+  if (valid && count) {
+    int16_t curve[SCREEN_W];
+    std::fill(curve, curve + raster.width, static_cast<int16_t>(-1));
+    const uint8_t firstValid = BMS_HISTORY_POINTS - count;
     for (int x = plotLeft; x <= plotRight; ++x) {
       const uint8_t globalIndex = static_cast<uint8_t>(
           (x - plotLeft) * (BMS_HISTORY_POINTS - 1) / (plotRight - plotLeft));
       if (globalIndex >= firstValid) {
-        curve[x] = mapY(bmsUi.history[globalIndex - firstValid]);
+        curve[x] = mapY(history[globalIndex - firstValid]);
       }
     }
     for (int x = plotLeft + 1; x <= plotRight; ++x) {
@@ -72,15 +72,21 @@ void drawBmsChart(bool valid) {
         const float opacity = 0.16f + 0.34f *
             (1.0f - abs(y - zeroY) / float(std::max(1, abs(fromY - zeroY))));
         const uint16_t shaded = powerChartColor(power, true);
-        uint16_t& pixel = bmsUi.chartPixels[y * BMS_CHART_W + x];
+        uint16_t& pixel = raster.pixels[y * raster.width + x];
         pixel = blend565(pixel, shaded, static_cast<uint8_t>(opacity * 255));
       }
-      drawSoftLine(bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H,
+      drawSoftLine(raster.pixels, raster.width, raster.height,
                    static_cast<float>(x - 1), static_cast<float>(curve[x - 1]),
                    static_cast<float>(x), static_cast<float>(curve[x]), color);
     }
   }
-  lv_obj_invalidate(bmsUi.chart);
+  lv_obj_invalidate(raster.object);
+}
+
+
+void drawBmsChart(bool valid) {
+  paintBmsPower({bmsUi.chart, bmsUi.chartPixels, BMS_CHART_W, BMS_CHART_H},
+                bmsUi.history, bmsUi.historyCount, valid);
 }
 
 void createBms() {

@@ -4,6 +4,7 @@
 
 #include "board_config.h"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -52,6 +53,7 @@ board_boot_info_t board_power_init(void) {
     gpio_set_level(BOARD_LCD_BL, 0);
     gpio_set_level(BOARD_GPS_EN, !BOARD_GPS_EN_ACTIVE_LEVEL);
 
+    ESP_ERROR_CHECK(rtc_gpio_deinit(BOARD_BUTTON));
     gpio_config_t wake = {
         .pin_bit_mask = 1ULL << BOARD_BUTTON,
         .mode = GPIO_MODE_INPUT,
@@ -91,6 +93,11 @@ esp_err_t board_power_prepare_deep_sleep(void) {
 
     ESP_RETURN_ON_ERROR(esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL), TAG,
                         "clear wake sources");
+    // EXT0 uses the RTC pad, whose pulls are independent of the digital GPIO.
+    ESP_RETURN_ON_ERROR(rtc_gpio_pullup_en(BOARD_BUTTON), TAG,
+                        "enable RTC button pull-up");
+    ESP_RETURN_ON_ERROR(rtc_gpio_pulldown_dis(BOARD_BUTTON), TAG,
+                        "disable RTC button pull-down");
     ESP_RETURN_ON_ERROR(esp_sleep_enable_ext0_wakeup(BOARD_BUTTON, 0), TAG,
                         "enable button wakeup");
 

@@ -20,7 +20,7 @@ static esp_lcd_panel_io_handle_t io_handle;
 static esp_lcd_panel_handle_t panel_handle;
 static lv_display_t* lvgl_display;
 static uint8_t brightness = 100;
-static bool rotation_180;
+
 static bool ready;
 
 static esp_err_t apply_backlight(uint8_t percent) {
@@ -68,7 +68,7 @@ esp_err_t display_init(void) {
         .data5_io_num = GPIO_NUM_NC,
         .data6_io_num = GPIO_NUM_NC,
         .data7_io_num = GPIO_NUM_NC,
-        .max_transfer_sz = BOARD_LCD_WIDTH * 32 * sizeof(uint16_t),
+        .max_transfer_sz = BOARD_LCD_HEIGHT * 32 * sizeof(uint16_t),
         .flags = SPICOMMON_BUSFLAG_MASTER,
         .isr_cpu_id = ESP_INTR_CPU_AFFINITY_AUTO,
         .intr_flags = 0,
@@ -98,8 +98,7 @@ esp_err_t display_init(void) {
             .lsb_first = 0,
             .cs_high_active = 0,
             // ESP32-S3 can feed SPI2 DMA directly from aligned OPI PSRAM.
-            // This is required for full-frame camera transfers; otherwise
-            // the driver allocates an internal bounce buffer for every chunk.
+            // Direct PSRAM DMA avoids allocating a bounce buffer per transfer.
             .psram_dma_direct = 1,
         },
     };
@@ -140,9 +139,8 @@ esp_err_t display_init(void) {
         .io_handle = io_handle,
         .panel_handle = panel_handle,
         .control_handle = NULL,
-        // 32 lines is exactly 10% of a 240x320 frame.  Espressif's LVGL
-        // guidance warns that smaller partial buffers severely reduce FPS.
-        .buffer_size = BOARD_LCD_WIDTH * 32,
+        // Size the partial buffers for up to 32 rows in either orientation.
+        .buffer_size = BOARD_LCD_HEIGHT * 32,
         .trans_size = 0,
         .double_buffer = true,
         .hres = BOARD_LCD_WIDTH,
@@ -186,29 +184,32 @@ esp_err_t display_set_brightness(uint8_t percent) {
     return apply_backlight(percent);
 }
 
-esp_err_t display_set_rotation_180(bool enabled) {
-    if (rotation_180 == enabled) return ESP_OK;
-    if (!ready) {
-        rotation_180 = enabled;
-        return ESP_OK;
-    }
+esp_err_t display_set_rotation(lv_display_rotation_t rotation) {
+    if (!ready) return ESP_ERR_INVALID_STATE;
+    if (rotation == display_get_rotation()) return ESP_OK;
     if (!lvgl_port_lock(250)) return ESP_ERR_TIMEOUT;
-    const esp_err_t result = esp_lcd_panel_mirror(panel_handle, enabled, enabled);
-    if (result == ESP_OK && lv_screen_active()) {
-        lv_obj_invalidate(lv_screen_active());
-    }
+    // Wait for queued SPI transfers before the LVGL port changes MADCTL.
+    const esp_err_t result = esp_lcd_panel_io_tx_param(io_handle, -1, NULL, 0);
+    if (result == ESP_OK) lv_display_set_rotation(lvgl_display, rotation);
     lvgl_port_unlock();
-    if (result == ESP_OK) {
-        rotation_180 = enabled;
-        lvgl_port_task_wake(LVGL_PORT_EVENT_USER, NULL);
-        ESP_LOGI(TAG, "display rotation: %s", enabled ? "180 degrees" : "normal");
-    }
     return result;
 }
 
+lv_display_rotation_t display_get_rotation(void) {
+    return lvgl_display ? lv_display_get_rotation(lvgl_display) : LV_DISPLAY_ROTATION_0;
+}
+
+int display_width(void) {
+    return lvgl_display ? lv_display_get_horizontal_resolution(lvgl_display) : BOARD_LCD_WIDTH;
+}
+
+int display_height(void) {
+    return lvgl_display ? lv_display_get_vertical_resolution(lvgl_display) : BOARD_LCD_HEIGHT;
+}
 esp_err_t display_draw_rgb565(int x, int y, int width, int height,
                               const uint16_t* pixels, bool swap_bytes) {
-    if (!ready || pixels == NULL || width <= 0 || height <= 0) {
+    if (!ready || pixels == NULL || width <= 0 || height <= 0 || x < 0 || y < 0 ||
+        width > display_width() - x || height > display_height() - y) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!swap_bytes) {
@@ -217,7 +218,7 @@ esp_err_t display_draw_rgb565(int x, int y, int width, int height,
                                 pixels),
                             TAG, "draw bitmap");
         // SPI color transfers are asynchronous. A parameter transaction with
-        // no payload drains the queue before the camera reuses its frame.
+        // no payload drains the queue before the caller reuses its frame.
         return esp_lcd_panel_io_tx_param(io_handle, -1, NULL, 0);
     }
 
@@ -256,13 +257,15 @@ esp_err_t display_clear(void) {
     // Clearing is infrequent; four rows save 13 KiB of always-resident SRAM.
     // The normal LVGL double buffers remain 32 lines in PSRAM.
     constexpr int kClearRowsPerChunk = 4;
-    static uint16_t s_clear_chunk[BOARD_LCD_WIDTH * kClearRowsPerChunk] = {0};
+    static uint16_t s_clear_chunk[BOARD_LCD_HEIGHT * kClearRowsPerChunk] = {0};
+    const int width = display_width();
+    const int height = display_height();
     esp_err_t result = ESP_OK;
-    for (int y = 0; y < BOARD_LCD_HEIGHT && result == ESP_OK;
+    for (int y = 0; y < height && result == ESP_OK;
          y += kClearRowsPerChunk) {
-        const int remaining = BOARD_LCD_HEIGHT - y;
+        const int remaining = height - y;
         const int rows = remaining < kClearRowsPerChunk ? remaining : kClearRowsPerChunk;
-        result = esp_lcd_panel_draw_bitmap(panel_handle, 0, y, BOARD_LCD_WIDTH,
+        result = esp_lcd_panel_draw_bitmap(panel_handle, 0, y, width,
                                            y + rows, s_clear_chunk);
     }
     if (result == ESP_OK) result = esp_lcd_panel_io_tx_param(io_handle, -1, NULL, 0);

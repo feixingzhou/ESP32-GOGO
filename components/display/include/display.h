@@ -15,7 +15,10 @@ lv_display_t* display_lvgl_handle(void);
 esp_err_t display_set_brightness(uint8_t percent);
 esp_err_t display_sleep(void);
 esp_err_t display_wake(void);
-esp_err_t display_set_rotation_180(bool enabled);
+esp_err_t display_set_rotation(lv_display_rotation_t rotation);
+lv_display_rotation_t display_get_rotation(void);
+int display_width(void);
+int display_height(void);
 esp_err_t display_draw_rgb565(int x, int y, int width, int height,
                               const uint16_t* pixels, bool swap_bytes);
 esp_err_t display_clear(void);

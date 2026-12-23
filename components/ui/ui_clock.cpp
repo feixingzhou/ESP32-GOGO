@@ -24,13 +24,31 @@ WeatherIcon iconForCode(uint8_t code) {
   return WeatherIcon::THUNDER;
 }
 
-const char* mediaForCode(uint8_t code) {
-  if (code == 0) return "sunny";
-  if (code <= 3) return "cloudy";
-  if (code <= 48) return "fog";
-  if (code <= 67 || (code >= 80 && code <= 82)) return "rain";
-  if ((code >= 71 && code <= 77) || (code >= 85 && code <= 86)) return "snow";
-  return "thunder";
+constexpr uint8_t kWindyBackdrop = 0xfe;
+
+struct WeatherMediaGroup {
+  const char* name;
+  const uint8_t* variants;
+  size_t count;
+};
+
+#define WEATHER_GROUP(name, ...)                                  \
+  constexpr uint8_t name##Variants[]{__VA_ARGS__};                 \
+  static_assert(std::size(name##Variants) >= 2 &&                  \
+                std::size(name##Variants) <= 6);                   \
+  constexpr WeatherMediaGroup name{#name, name##Variants, std::size(name##Variants)};
+#include "weather_variants.inc"
+#undef WEATHER_GROUP
+
+const WeatherMediaGroup& mediaForCode(uint8_t code) {
+  if (code == kWindyBackdrop) return windy;
+  if (code == 0) return sunny;
+  if (code <= 2) return cloudy;
+  if (code == 3) return overcast;
+  if (code <= 48) return fog;
+  if (code <= 67 || (code >= 80 && code <= 82)) return rain;
+  if ((code >= 71 && code <= 77) || (code >= 85 && code <= 86)) return snow;
+  return thunder;
 }
 
 void addCloud(lv_obj_t* root, lv_color_t color, int y) {
@@ -87,26 +105,67 @@ void makeFallbackMedia(uint8_t code) {
   }
 }
 
-void loadWeatherMedia(uint8_t code) {
-  if (home.mediaCode == code || !home.mediaPixels) return;
-  makeFallbackMedia(code);
-  bool loaded = false;
-  const char* base = mediaForCode(code);
-  const uint8_t variants = strcmp(base, "sunny") == 0 ? 4 :
-                           strcmp(base, "cloudy") == 0 ? 3 :
-                           strcmp(base, "rain") == 0 ||
-                           strcmp(base, "thunder") == 0 ||
-                           strcmp(base, "fog") == 0 ? 3 :
-                           strcmp(base, "snow") == 0 ? 2 : 1;
-  const uint8_t variant = variants > 1 ? esp_random() % variants : 0;
-  char path[96];
-  if (variant == 0) {
-    snprintf(path, sizeof(path), "/littlefs/weather/%s.r565", base);
-  } else {
-    snprintf(path, sizeof(path), "/littlefs/weather/%s_%u.r565", base,
-             variant);
+void makeWeatherMediaFallback(uint16_t* pixels, int width, int height, uint8_t code) {
+  const uint16_t top = code == 0 ? rgb565(71, 47, 16) : rgb565(24, 48, 65);
+  const uint16_t bottom = code >= 95 ? rgb565(42, 12, 15) : rgb565(8, 14, 23);
+  for (int y = 0; y < height; ++y) {
+    const uint16_t color = lerp565(top, bottom, y / float(std::max(1, height - 1)));
+    std::fill(pixels + y * width, pixels + (y + 1) * width, color);
   }
+}
+
+constexpr size_t kWeatherNameLength = 12;
+
+#ifdef GOGO_EMBED_WEATHER_REFRESH
+uint32_t weatherPackWord(const uint8_t* bytes) {
+  return bytes[0] | (uint32_t(bytes[1]) << 8) | (uint32_t(bytes[2]) << 16) |
+         (uint32_t(bytes[3]) << 24);
+}
+
+bool readPackedWeather(uint16_t* pixels, int width, int height, const char* name) {
+  const auto size = reinterpret_cast<uintptr_t>(weather_pack_end) -
+                    reinterpret_cast<uintptr_t>(weather_pack_start);
+  constexpr size_t entrySize = kWeatherNameLength + 8;
+  if (size < 8 || std::memcmp(weather_pack_start, "WXPK", 4) != 0) return false;
+  const auto count = weatherPackWord(weather_pack_start + 4);
+  if (count > (size - 8) / entrySize) return false;
+  const auto* entry = weather_pack_start + 8;
+  for (uint32_t i = 0; i < count; ++i, entry += entrySize) {
+    if (std::strncmp(reinterpret_cast<const char*>(entry), name, kWeatherNameLength)) continue;
+    const size_t offset = weatherPackWord(entry + kWeatherNameLength);
+    const size_t length = weatherPackWord(entry + kWeatherNameLength + 4);
+    if (offset > size || length > size - offset) return false;
+    const bool exact = width == MEDIA_W && height == MEDIA_H;
+    auto* decoded = exact ? pixels : allocCanvasPixels(MEDIA_W, MEDIA_H, "weather crop");
+    if (!decoded) return false;
+    constexpr uLongf decodedSize = MEDIA_W * MEDIA_H * sizeof(uint16_t);
+    auto outputSize = decodedSize;
+    const bool loaded = uncompress(reinterpret_cast<Bytef*>(decoded), &outputSize,
+                                  weather_pack_start + offset, length) == Z_OK &&
+                        outputSize == decodedSize;
+    if (!exact) {
+      if (loaded) {
+        const int left = (MEDIA_W - width) / 2;
+        const int top = (MEDIA_H - height) / 2;
+        for (int y = 0; y < height; ++y)
+          std::copy_n(decoded + (y + top) * MEDIA_W + left, width, pixels + y * width);
+      }
+      free(decoded);
+    }
+    return loaded;
+  }
+  return false;
+}
+#endif
+
+bool readWeatherMedia(uint16_t* pixels, int width, int height, const char* name) {
+#ifdef GOGO_EMBED_WEATHER_REFRESH
+  if (readPackedWeather(pixels, width, height, name)) return true;
+#endif
+  char path[64];
+  snprintf(path, sizeof(path), "/littlefs/weather/%s.r565", name);
   FILE* file = fopen(path, "rb");
+  bool loaded = false;
   if (file) {
     uint8_t header[12]{};
     fseek(file, 0, SEEK_END);
@@ -117,20 +176,69 @@ void loadWeatherMedia(uint8_t code) {
         memcmp(header, "R565", 4) == 0 &&
         (header[4] | (header[5] << 8)) == MEDIA_W &&
         (header[6] | (header[7] << 8)) == MEDIA_H) {
-      loaded = fread(home.mediaPixels, 1, MEDIA_W * MEDIA_H * 2, file) ==
-               MEDIA_W * MEDIA_H * 2;
+      if (width == MEDIA_W && height == MEDIA_H) {
+        loaded = fread(pixels, sizeof(uint16_t), width * height, file) ==
+                 static_cast<size_t>(width * height);
+      } else {
+        const int left = (MEDIA_W - width) / 2;
+        const int top = (MEDIA_H - height) / 2;
+        uint16_t row[MEDIA_W];
+        loaded = fseek(file, sizeof(header) + top * sizeof(row), SEEK_SET) == 0;
+        for (int y = 0; loaded && y < height; ++y) {
+          loaded = fread(row, sizeof(uint16_t), MEDIA_W, file) == MEDIA_W;
+          if (loaded) std::copy_n(row + left, width, pixels + y * width);
+        }
+      }
     }
     fclose(file);
   }
-  if (!loaded) {
-    ESP_LOGD(TAG, "weather media %s unavailable; using generated fallback",
-             base);
-  }
-  home.mediaCode = code;
-  lv_obj_invalidate(home.media);
+  return loaded;
 }
 
-void updateHomeWeatherMetrics(const ClockView& view) {
+void shadeWeatherMedia(uint16_t* pixels, int width, int height) {
+  const int start = height / 4;
+  const int end = height * 4 / 5;
+  for (int y = start; y < height; ++y) {
+    const unsigned light = 255 - 164 * std::min(y - start, end - start) / (end - start);
+    for (int x = 0; x < width; ++x) {
+      auto& pixel = pixels[y * width + x];
+      const unsigned red = ((pixel >> 11) * light + 127) / 255;
+      const unsigned green = (((pixel >> 5) & 63) * light + 127) / 255;
+      const unsigned blue = ((pixel & 31) * light + 127) / 255;
+      pixel = (red << 11) | (green << 5) | blue;
+    }
+  }
+}
+
+void loadWeatherBackdrop(lv_obj_t* canvas, uint16_t* pixels, int width, int height,
+                         const ClockView& clock, WeatherBackdrop& backdrop) {
+  if (!canvas || !pixels || width <= 0 || width > MEDIA_W || height <= 0 || height > MEDIA_H)
+    return;
+  uint8_t code = clock.weatherOnline ? clock.weatherCode : 3;
+  if (clock.weatherOnline && code <= 3 &&
+      (clock.weatherWindSpeedKmh >= 40 || clock.weatherWindGustKmh >= 55))
+    code = kWindyBackdrop;
+  if (backdrop.code == code && backdrop.epoch == clock.weatherUpdatedEpoch) return;
+  const auto& group = mediaForCode(code);
+  uint8_t variant = esp_random() % group.count;
+  if (backdrop.code == code && backdrop.variant < group.count) {
+    variant = esp_random() % (group.count - 1);
+    if (variant >= backdrop.variant) ++variant;
+  }
+  const uint8_t photo = group.variants[variant];
+  char name[kWeatherNameLength];
+  if (photo) snprintf(name, sizeof(name), "%s_%u", group.name, unsigned(photo));
+  else strlcpy(name, group.name, sizeof(name));
+  if (readWeatherMedia(pixels, width, height, name) ||
+      (photo && readWeatherMedia(pixels, width, height, group.name)))
+    shadeWeatherMedia(pixels, width, height);
+  else makeWeatherMediaFallback(pixels, width, height, code);
+  backdrop = {code, variant, clock.weatherUpdatedEpoch};
+  lv_obj_invalidate(canvas);
+}
+
+void updateHomeWeatherMetrics(const ClockView& view, lv_obj_t* const* valuesUi,
+                              lv_obj_t* const* titlesUi) {
   static const char* titles[6] = {
       "体感温度", "空气质量", "阵风", "气压", "云量", "能见度"};
   char values[6][18];
@@ -151,53 +259,57 @@ void updateHomeWeatherMetrics(const ClockView& view) {
   static const lv_color_t colors[6] = {C_ORANGE, C_GREEN, C_YELLOW,
                                        C_WHITE, C_DIM, C_GREEN};
   for (uint8_t i = 0; i < 6; ++i) {
-    lv_label_set_text(home.weatherMetricValue[i], values[i]);
-    lv_label_set_text(home.weatherMetricTitle[i], titles[i]);
-    lv_obj_set_style_text_color(home.weatherMetricValue[i],
+    lv_label_set_text(valuesUi[i], values[i]);
+    lv_label_set_text(titlesUi[i], titles[i]);
+    lv_obj_set_style_text_color(valuesUi[i],
                                 view.weatherOnline ? colors[i] : C_DIM, 0);
   }
   if (view.weatherOnline && view.weatherUsAqi >= 0) {
     const lv_color_t aqiColor = view.weatherUsAqi <= 50 ? C_GREEN
                               : view.weatherUsAqi <= 100 ? C_YELLOW : C_RED;
-    lv_obj_set_style_text_color(home.weatherMetricValue[1], aqiColor, 0);
+    lv_obj_set_style_text_color(valuesUi[1], aqiColor, 0);
   }
 }
 
 void rebuildLauncherIcon(lv_obj_t* root, uint8_t appId, lv_color_t color) {
   if (!root) return;
   lv_obj_clean(root);
-  // AppId values are intentionally kept as wire-format bytes in AppSnapshot,
-  // so this display component remains independent from the app-shell header.
-  switch (appId) {
-    case 1:  // Instrument / BMS
+  switch (static_cast<AppId>(appId)) {
+    case AppId::BMS:
       iconPart(root, 4, 11, 28, 14, color, 3);
       iconPart(root, 8, 14, 20, 8, C_CARD, 2);
       iconPart(root, 14, 7, 8, 4, color, 1);
       break;
-    case 2:  // Settings
+    case AppId::SETTINGS:
       iconPart(root, 11, 4, 14, 28, color, 5);
       iconPart(root, 4, 11, 28, 14, color, 5);
       iconPart(root, 13, 13, 10, 10, C_CARD, LV_RADIUS_CIRCLE);
       break;
-    case 3:  // Gallery
+    case AppId::GALLERY:
       iconPart(root, 3, 6, 30, 24, color, 4);
       iconPart(root, 6, 9, 24, 18, C_CARD, 2);
       iconPart(root, 9, 12, 5, 5, C_YELLOW, LV_RADIUS_CIRCLE);
       iconPart(root, 9, 22, 15, 2, color, 1);
       iconPart(root, 18, 19, 8, 5, color, 1);
       break;
-    case 4:  // NAS
+    case AppId::NAS:
       iconPart(root, 5, 6, 28, 25, color, 4);
       iconPart(root, 8, 10, 22, 1, C_CARD, 0);
       iconPart(root, 8, 18, 22, 1, C_CARD, 0);
       iconPart(root, 9, 13, 3, 3, C_GREEN, LV_RADIUS_CIRCLE);
       iconPart(root, 9, 21, 3, 3, C_GREEN, LV_RADIUS_CIRCLE);
       break;
-    case 5:  // Camera
+    case AppId::CAMERA:
       iconPart(root, 4, 11, 29, 18, color, 5);
       iconPart(root, 10, 7, 10, 5, color, 1);
       iconPart(root, 13, 14, 11, 11, C_CARD, LV_RADIUS_CIRCLE);
       iconPart(root, 16, 17, 5, 5, color, LV_RADIUS_CIRCLE);
+      break;
+    case AppId::BAMBU:
+      iconPart(root, 5, 5, 26, 25, color, 3);
+      iconPart(root, 8, 8, 20, 17, C_CARD, 2);
+      iconPart(root, 10, 20, 16, 2, color, 0);
+      iconPart(root, 16, 10, 4, 6, color, 1);
       break;
     default:
       iconPart(root, 6, 6, 24, 24, color, 6);
@@ -208,6 +320,52 @@ void rebuildLauncherIcon(lv_obj_t* root, uint8_t appId, lv_color_t color) {
 uint8_t launcherWrap(uint8_t value, int offset, uint8_t count) {
   if (!count) return 0;
   return static_cast<uint8_t>((static_cast<int>(value) + offset + count) % count);
+}
+
+void setRollingTextY(void* label, int32_t y) { lv_obj_set_y(static_cast<lv_obj_t*>(label), y); }
+
+void animateRollingText(lv_obj_t* label, int from, int to, uint32_t duration) {
+  lv_anim_t animation;
+  lv_anim_init(&animation);
+  lv_anim_set_var(&animation, label);
+  lv_anim_set_values(&animation, from, to);
+  lv_anim_set_exec_cb(&animation, setRollingTextY);
+  lv_anim_set_duration(&animation, duration);
+  lv_anim_set_path_cb(&animation, lv_anim_path_ease_out);
+  lv_anim_start(&animation);
+}
+
+void createRollingText(RollingText& roll, lv_obj_t* parent, int x, int y, int width,
+                       const lv_font_t* font, UiColor color, lv_text_align_t align) {
+  auto* viewport = lv_obj_create(parent);
+  lv_obj_remove_style_all(viewport);
+  lv_obj_set_pos(viewport, x, y);
+  lv_obj_set_size(viewport, width, font->line_height);
+  lv_obj_clear_flag(viewport, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  lv_obj_clear_flag(viewport, LV_OBJ_FLAG_SCROLLABLE);
+  roll.height = font->line_height;
+  for (auto*& label : roll.label) {
+    label = createLabel(viewport, font, color, 0, roll.height, width, align);
+    lv_label_set_text(label, "");
+  }
+  lv_obj_set_y(roll.label[0], 0);
+}
+
+void updateRollingText(RollingText& roll, const char* text, uint32_t duration) {
+  auto* outgoing = roll.label[roll.front];
+  const char* current = lv_label_get_text(outgoing);
+  if (!std::strcmp(current, text)) return;
+  if (!*current) {
+    lv_label_set_text(outgoing, text);
+    return;
+  }
+  auto* incoming = roll.label[roll.front ^ 1];
+  lv_anim_delete(outgoing, setRollingTextY);
+  lv_anim_delete(incoming, setRollingTextY);
+  lv_label_set_text(incoming, text);
+  animateRollingText(outgoing, 0, -roll.height, duration);
+  animateRollingText(incoming, roll.height, 0, duration);
+  roll.front ^= 1;
 }
 
 void createHome() {
@@ -227,9 +385,7 @@ void createHome() {
                                     C_WHITE, 7, 5, 130);
   lv_label_set_text(homeTitle, "时钟");
 
-  // CLOCK hero card: exact 230x150 placement and two-stop LVGL gradient from
-  // the Editor export.  The time label's y=118 is the resolved left_mid+48px
-  // alignment used by the XML screen.
+  // Weather poster with separate hour/minute and rolling seconds labels.
   home.mediaPanel = createPanel(home.screen, 5, 20, 230, 150, 12);
   lv_obj_set_style_border_width(home.mediaPanel, 0, 0);
   lv_obj_set_style_bg_color(home.mediaPanel, lv_color_hex(0x2E3D52), 0);
@@ -246,7 +402,12 @@ void createHome() {
   }
   makeFallbackMedia(3);
   home.time = createLabel(home.screen, &lv_font_dashboard_time_48, C_WHITE,
-                          12, 118, 218, LV_TEXT_ALIGN_LEFT);
+                          12, 118, 172, LV_TEXT_ALIGN_LEFT);
+  // Equal-width cells keep the seconds fixed while the hour/minute glyphs change.
+  constexpr int secondCellWidth = 16;
+  for (size_t i = 0; i < std::size(home.seconds); ++i)
+    createRollingText(home.seconds[i], home.screen, 190 + secondCellWidth * i, 144,
+                      secondCellWidth, &lv_font_dashboard_time_18, C_WHITE, LV_TEXT_ALIGN_CENTER);
 
   // Weather summary row. Values, district and weather icon sit 2px lower than
   // the humidity icon, whose source asset is deliberately left unchanged.
@@ -358,29 +519,12 @@ void showRainPage(const ClockView& view) {
   }
 }
 
-void lvglUiShowClock(const ClockView& view) {
-  if (!ready) return;
-  if (view.weatherRainVisible) {
-    showRainPage(view);
-    return;
-  }
-  createHome();
-  // The weather dashboard fills the bottom of the screen, so it deliberately
-  // omits the pager. The forecast subpage still exposes the two-page context.
-  loadPage(home.screen, Page::HOME, 0, 0, "时钟");
-  lv_obj_set_style_text_color(home.statusWifi,
-                              view.wifiConnected ? C_WHITE : C_FAINT, 0);
-  lv_obj_set_style_text_color(home.statusGps,
-                              view.gpsActive ? C_WHITE : C_FAINT, 0);
-  lv_obj_set_style_text_color(home.statusBle, C_FAINT, 0);
-  updateStatusBarIcons(view.wifiConnected, view.gpsActive, false);
-  lv_label_set_text(home.time, view.timeText);
-  const char* district = view.weatherDistrict && *view.weatherDistrict
-      ? view.weatherDistrict : "集美区";
+void updatePortraitWeather(const ClockView& view) {
+  const char* district = *view.weatherDistrict ? view.weatherDistrict : "--";
   // Reverse geocoding can return uncommon place-name glyphs. Never render a
   // missing-glyph square: retain the cached/default district until supported.
   lv_label_set_text(home.location,
-                    uiFontSupports(district) ? district : "集美区");
+                    uiFontSupports(district) ? district : "--");
   if (view.weatherOnline) {
     lv_label_set_text_fmt(home.temperature, "%ld°", lroundf(view.weatherTemperatureC));
     lv_label_set_text_fmt(home.humidity, "%u%%", view.weatherHumidity);
@@ -389,7 +533,7 @@ void lvglUiShowClock(const ClockView& view) {
     lv_label_set_text(home.humidity, "-%");
   }
   const uint8_t iconCode = view.weatherOnline ? view.weatherCode : 3;
-  loadWeatherMedia(iconCode);
+  loadWeatherBackdrop(home.media, home.mediaPixels, MEDIA_W, MEDIA_H, view, home.backdrop);
   if (home.iconCode != iconCode) {
     home.iconCode = iconCode;
     rebuildWeatherIcon(home.weatherIcon, iconCode);
@@ -398,19 +542,51 @@ void lvglUiShowClock(const ClockView& view) {
                                view.weatherOnline ? LV_OPA_COVER : LV_OPA_30, 0);
   lv_obj_set_style_opa_layered(home.humidityIcon,
                                view.weatherOnline ? LV_OPA_COVER : LV_OPA_30, 0);
-  updateHomeWeatherMetrics(view);
+  updateHomeWeatherMetrics(view, home.weatherMetricValue, home.weatherMetricTitle);
+}
+
+void lvglUiShowClock(const ClockView& view, uint32_t weatherRevision) {
+  if (!ready) return;
+  if (view.weatherRainVisible) {
+    showRainPage(view);
+    return;
+  }
+  createHome();
+  const bool entering = lv_screen_active() != home.screen;
+  if (entering) loadPage(home.screen, Page::HOME, 0, 0, "时钟");
+  if (entering || home.wifiConnected != view.wifiConnected || home.gpsActive != view.gpsActive) {
+    home.wifiConnected = view.wifiConnected;
+    home.gpsActive = view.gpsActive;
+    lv_obj_set_style_text_color(home.statusWifi, view.wifiConnected ? C_WHITE : C_FAINT, 0);
+    lv_obj_set_style_text_color(home.statusGps, view.gpsActive ? C_WHITE : C_FAINT, 0);
+    updateStatusBarIcons(view.wifiConnected, view.gpsActive, false);
+  }
+  if (std::strcmp(lv_label_get_text(home.time), view.timeText))
+    lv_label_set_text(home.time, view.timeText);
+  for (size_t i = 0; i < std::size(home.seconds); ++i) {
+    const char glyph[]{view.secondsText[i], '\0'};
+    updateRollingText(home.seconds[i], glyph, 135);
+  }
+  if (!home.weatherSampled || home.weatherRevision != weatherRevision) {
+    home.weatherSampled = true;
+    home.weatherRevision = weatherRevision;
+    updatePortraitWeather(view);
+  }
   if (home.launcherVisible != view.launcherVisible) {
     home.launcherVisible = view.launcherVisible;
     animateY(home.launcher, view.launcherVisible ? 148 : 330);
   }
+  if (!view.launcherVisible) return;
   const uint8_t count = std::min<uint8_t>(view.enabledAppCount,
                                           APP_MAX_LAUNCHER_APPS);
   for (uint8_t slot = 0; slot < 3; ++slot) {
     const bool selected = slot == 1;
     const uint8_t index = launcherWrap(view.selectedAppIndex,
                                        static_cast<int>(slot) - 1, count);
-    const char* name = count ? view.launcherAppNames[index] : "";
+    const char* name = count && view.launcherAppNames[index] ? view.launcherAppNames[index] : "";
     const uint8_t appId = count ? view.launcherAppIds[index] : 0;
+    if (home.launcherIconAppId[slot] == appId &&
+        !std::strcmp(lv_label_get_text(home.launcherName[slot]), name)) continue;
     const lv_color_t color = selected ? C_GREEN : C_DIM;
     lv_label_set_text(home.launcherName[slot], name ? name : "");
     // The micro font intentionally has a compact ASCII-only glyph set.  Keep

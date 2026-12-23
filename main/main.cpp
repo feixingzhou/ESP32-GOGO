@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 #include "gps.h"
 #include "network.h"
 #include "nas_monitor.h"
+#include "bambu_cloud.h"
 #include "weather.h"
 #include "web_server.h"
 
@@ -71,11 +73,14 @@ uint32_t last_rendered_bms_revision;
 uint32_t last_rendered_gps_revision;
 uint32_t last_rendered_weather_revision;
 uint32_t last_rendered_nas_revision;
+uint32_t last_rendered_bambu_revision;
+uint8_t bambu_panel;
 uint32_t ui_status_revision;
 uint32_t last_rendered_status_revision;
 uint32_t last_render_failure_log_ms;
 uint32_t last_bms_health_log_ms;
-bool boot_location_acquired;
+uint32_t last_weather_location_save_ms;
+bool weather_location_save_attempted;
 bool wifi_was_connected;
 bool button_hold_active;
 bool screen_asleep;
@@ -85,6 +90,7 @@ bool wifi_session_saw_connection;
 uint32_t wifi_session_started_ms;
 uint32_t wifi_session_fetch_revision;
 uint32_t next_clock_wifi_refresh_ms;
+uint32_t next_continuous_wifi_retry_ms;
 Settings pending_settings;
 uint32_t bms_notice_until_ms;
 
@@ -93,31 +99,36 @@ AppPage bms_page_id();
 AppPage settings_page();
 AppPage gallery_page();
 AppPage nas_page();
-AppPage camera_page();
 esp_err_t start_noop();
 esp_err_t start_bms_module();
 esp_err_t start_settings_module();
 esp_err_t start_gallery_module();
 esp_err_t start_nas_module();
-esp_err_t start_camera_module();
 void stop_noop(AppStopReason reason);
 void stop_bms_module(AppStopReason reason);
 void stop_settings_module(AppStopReason reason);
 void stop_gallery_module(AppStopReason reason);
 void stop_nas_module(AppStopReason reason);
-void stop_camera_module(AppStopReason reason);
 void update_clock_module(uint32_t current_ms);
 void update_bms_module(uint32_t current_ms);
 void update_settings_module(uint32_t current_ms);
 void update_gallery_module(uint32_t current_ms);
 void update_nas_module(uint32_t current_ms);
-void update_camera_module(uint32_t current_ms);
 void button_clock_module(button_event_t event);
 void button_bms_module(button_event_t event);
 void button_settings_module(button_event_t event);
 void button_gallery_module(button_event_t event);
 void button_nas_module(button_event_t event);
+AppPage camera_page();
+AppPage bambu_page_id();
+esp_err_t start_camera_module();
+esp_err_t start_bambu_module();
+void stop_camera_module(AppStopReason reason);
+void stop_bambu_module(AppStopReason reason);
+void update_camera_module(uint32_t current_ms);
+void update_bambu_module(uint32_t current_ms);
 void button_camera_module(button_event_t event);
+void button_bambu_module(button_event_t event);
 bool render_lvgl_module(const AppSnapshot& current_snapshot);
 bool render_owned_module(const AppSnapshot& current_snapshot);
 
@@ -140,6 +151,9 @@ constexpr AppModule kAppModules[] = {
     {{AppId::CAMERA, "相机", true}, camera_page, start_camera_module,
      stop_camera_module, update_camera_module, button_camera_module,
      render_owned_module, AppNetworkPolicy::OFFLINE, false},
+    {{AppId::BAMBU, "拓竹打印机", true}, bambu_page_id, start_bambu_module, stop_bambu_module,
+     update_bambu_module, button_bambu_module, render_lvgl_module,
+     AppNetworkPolicy::CONTINUOUS, false},
 };
 
 template <std::size_t N>
@@ -188,6 +202,7 @@ void sync_navigation_snapshot() {
     snapshot.settings_editing = setting_editing;
     snapshot.weather_rain_visible = weather_rain_visible;
     snapshot.nas_page = nas_page_index;
+    snapshot.bambu_panel = bambu_panel;
 
     snapshot.page = current_module().page();
 }
@@ -202,6 +217,7 @@ void render_current() {
     publish_snapshot();
     if (app_shell.current() == AppId::BMS && bms_notice_until_ms &&
         static_cast<int32_t>(now_ms() - bms_notice_until_ms) < 0) return;
+    const uint32_t printer_revision = bambu_cloud_revision();
     const bool rendered = current_module().render(snapshot);
     if (!rendered) {
         const uint32_t now = now_ms();
@@ -219,6 +235,7 @@ void render_current() {
     last_rendered_gps_revision = snapshot.gps_revision;
     last_rendered_weather_revision = snapshot.weather_revision;
     last_rendered_nas_revision = snapshot.nas_revision;
+    last_rendered_bambu_revision = printer_revision;
     last_rendered_status_revision = ui_status_revision;
 }
 
@@ -251,6 +268,7 @@ void sync_web_server() {
 }
 
 void stop_wifi_session() {
+    weather_set_network_active(false);
     bms_history_end_upload_window();
     if (!wifi_session_active) return;
     wifi_session_active = false;
@@ -269,13 +287,13 @@ void stop_wifi_session() {
 void request_clock_wifi_refresh(uint32_t current_ms) {
     if (current_module().network_policy != AppNetworkPolicy::CLOCK_REFRESH ||
         wifi_session_active ||
-        !snapshot.settings.wifi_enabled) return;
+        !snapshot.settings.wifi_enabled || !nas_monitor_transport_idle() ||
+        !bambu_cloud_transport_idle()) return;
     wifi_session_fetch_revision = weather_fetch_revision();
     wifi_session_started_ms = current_ms;
     wifi_session_saw_connection = false;
     wifi_session_active = true;
     bms_history_begin_upload_window();
-    weather_request_refresh();
     const esp_err_t result = network_set_sta_active(
         true, NetworkStaPowerSave::MIN_MODEM);
     if (result != ESP_OK) {
@@ -285,6 +303,8 @@ void request_clock_wifi_refresh(uint32_t current_ms) {
         next_clock_wifi_refresh_ms = current_ms + kClockWifiStartRetryMs;
         return;
     }
+    weather_request_refresh();
+    weather_set_network_active(true);
     sync_web_server();
     ESP_LOGI(TAG, "clock Wi-Fi refresh window started");
     ++ui_status_revision;
@@ -293,7 +313,10 @@ void request_clock_wifi_refresh(uint32_t current_ms) {
 void update_wireless_lifecycle(uint32_t current_ms) {
     const AppNetworkPolicy policy = current_module().network_policy;
     if (policy == AppNetworkPolicy::CONTINUOUS) {
-        if (!wifi_session_active && snapshot.settings.wifi_enabled) {
+        if (!wifi_session_active && snapshot.settings.wifi_enabled &&
+            (!next_continuous_wifi_retry_ms ||
+             static_cast<int32_t>(current_ms - next_continuous_wifi_retry_ms) >= 0)) {
+            next_continuous_wifi_retry_ms = 0;
             wifi_session_active = true;
             bms_history_begin_upload_window();
             const esp_err_t result = network_set_sta_active(
@@ -301,14 +324,22 @@ void update_wireless_lifecycle(uint32_t current_ms) {
             if (result != ESP_OK) {
                 bms_history_end_upload_window();
                 wifi_session_active = false;
-                ESP_LOGW(TAG, "start NAS STA session: %s", esp_err_to_name(result));
+                next_continuous_wifi_retry_ms = current_ms + 2000;
+                ESP_LOGW(TAG, "start app STA session: %s", esp_err_to_name(result));
             }
             sync_web_server();
         }
-        nas_monitor_set_active(true);
+        const AppId app = app_shell.current();
+        // Wait for the previous app to release its transport before allocating
+        // another one. The UI continues to run while the network workers stop.
+        nas_monitor_set_active(app == AppId::NAS && weather_transport_idle() &&
+                               bambu_cloud_transport_idle());
+        bambu_cloud_set_active(app == AppId::BAMBU && weather_transport_idle() &&
+                               nas_monitor_transport_idle());
         return;
     }
     nas_monitor_set_active(false);
+    bambu_cloud_set_active(false);
     if (policy != AppNetworkPolicy::CLOCK_REFRESH) {
         if (wifi_session_active) stop_wifi_session();
         return;
@@ -339,13 +370,11 @@ void update_wireless_lifecycle(uint32_t current_ms) {
 void persist_runtime_state() {
     const Settings base = app_settings_copy();
     snapshot.settings = base;
-    snapshot.settings.location_valid = base.location_valid || snapshot.gps.has_fix;
-    if (snapshot.gps.has_fix) {
-        snapshot.settings.latitude = snapshot.gps.latitude;
-        snapshot.settings.longitude = snapshot.gps.longitude;
-    }
+    snapshot.weather = weather_state_copy();
     if (snapshot.weather.valid) {
         snapshot.settings.weather_cache_valid = true;
+        strlcpy(snapshot.settings.weather_district, snapshot.weather.district,
+                sizeof(snapshot.settings.weather_district));
         snapshot.settings.weather_temperature_c = snapshot.weather.temperature_c;
         snapshot.settings.weather_apparent_c = snapshot.weather.apparent_temperature_c;
         snapshot.settings.weather_humidity = snapshot.weather.humidity;
@@ -371,6 +400,53 @@ void persist_runtime_state() {
     app_storage_apply_patch(base, snapshot.settings);
 }
 
+bool weather_position_moved(const GpsState& gps, const Settings& saved) {
+    if (!gps.valid || !gps.has_fix || !std::isfinite(gps.latitude) ||
+        !std::isfinite(gps.longitude) || std::fabs(gps.latitude) > 90 ||
+        std::fabs(gps.longitude) > 180) return false;
+    if (!saved.location_valid) return true;
+    constexpr double radians_per_degree = 0.017453292519943295;
+    const double lat_delta = gps.latitude - saved.latitude;
+    const double lon_delta = std::remainder(gps.longitude - saved.longitude, 360.0) *
+                             std::cos(gps.latitude * radians_per_degree);
+    return std::hypot(lat_delta, lon_delta) * 111195.0 >= 1000.0;
+}
+
+[[gnu::noinline]] void save_weather_position(uint32_t now) {
+    if (weather_location_save_attempted && now - last_weather_location_save_ms < 60000) return;
+    weather_location_save_attempted = true;
+    last_weather_location_save_ms = now;
+    const Settings base = app_settings_copy();
+    if (!weather_position_moved(snapshot.gps, base)) return;
+    snapshot.settings = base;
+    snapshot.settings.location_valid = true;
+    snapshot.settings.latitude = snapshot.gps.latitude;
+    snapshot.settings.longitude = snapshot.gps.longitude;
+    snapshot.settings.district[0] = 0;
+    snapshot.settings.weather_cache_valid = false;
+    if (app_storage_apply_patch(base, snapshot.settings) != ESP_OK) {
+        snapshot.settings = base;
+        ESP_LOGW(TAG, "Could not save GPS weather location");
+        return;
+    }
+    weather_set_location(true, snapshot.settings.latitude, snapshot.settings.longitude, "");
+    next_clock_wifi_refresh_ms = now;
+}
+
+[[gnu::noinline]] void save_weather_district() {
+    const Settings base = app_settings_copy();
+    if (!base.location_valid) return;
+    char district[64]{};
+    if (!weather_gps_district(base.latitude, base.longitude, district) ||
+        std::strcmp(base.district, district) == 0) return;
+    snapshot.settings = base;
+    strlcpy(snapshot.settings.district, district, sizeof(snapshot.settings.district));
+    if (app_storage_apply_patch(base, snapshot.settings) != ESP_OK) {
+        snapshot.settings = base;
+        ESP_LOGW(TAG, "Could not save weather district");
+    }
+}
+
 AppPage clock_page() { return AppPage::CLOCK; }
 
 AppPage bms_page_id() {
@@ -383,7 +459,6 @@ AppPage bms_page_id() {
 AppPage settings_page() { return AppPage::SETTINGS; }
 AppPage gallery_page() { return AppPage::GALLERY; }
 AppPage nas_page() { return AppPage::NAS; }
-AppPage camera_page() { return AppPage::CAMERA; }
 
 esp_err_t start_noop() { return ESP_OK; }
 void stop_noop(AppStopReason) {}
@@ -428,19 +503,6 @@ void stop_gallery_module(AppStopReason) { gallery_exit(); }
 
 esp_err_t start_nas_module() {
     nas_page_index = 0;
-    if (snapshot.settings.wifi_enabled) {
-        wifi_session_active = true;
-        bms_history_begin_upload_window();
-        const esp_err_t result = network_set_sta_active(
-            true, NetworkStaPowerSave::NONE);
-        if (result != ESP_OK) {
-            bms_history_end_upload_window();
-            wifi_session_active = false;
-            ESP_LOGW(TAG, "start NAS STA session: %s", esp_err_to_name(result));
-        }
-    }
-    sync_web_server();
-    nas_monitor_set_active(true);
     return ESP_OK;
 }
 
@@ -454,6 +516,9 @@ void stop_nas_module(AppStopReason) {
     wifi_was_connected = false;
 }
 
+
+AppPage camera_page() { return AppPage::CAMERA; }
+
 esp_err_t start_camera_module() {
     stop_wifi_session();
     const esp_err_t result = camera_app_start(snapshot.settings);
@@ -466,13 +531,27 @@ esp_err_t start_camera_module() {
 
 void stop_camera_module(AppStopReason) { camera_app_stop(); }
 
+AppPage bambu_page_id() { return AppPage::BAMBU; }
+
+esp_err_t start_bambu_module() {
+    bambu_panel = 0;
+    return ESP_OK;
+}
+
+void stop_bambu_module(AppStopReason) {
+    bambu_cloud_set_active(false);
+    bms_history_end_upload_window();
+    wifi_session_active = false;
+    wifi_session_saw_connection = false;
+    wifi_was_connected = false;
+}
+
 bool render_lvgl_module(const AppSnapshot& current_snapshot) {
     return app_ui_render(current_snapshot);
 }
 
 bool render_owned_module(const AppSnapshot&) {
-    // Gallery and camera own the panel while active. Their worker/component
-    // performs the actual drawing; publishing the snapshot is still useful.
+    // Gallery and camera draw directly to the panel while active.
     return true;
 }
 
@@ -481,7 +560,7 @@ void go_home() {
     app_shell.go_home();
     previous.stop(AppStopReason::NAVIGATION);
     update_gps_lifecycle();
-    request_clock_wifi_refresh(now_ms());
+    next_clock_wifi_refresh_ms = now_ms();
     setting_editing = false;
     render_current();
 }
@@ -493,8 +572,12 @@ void enter_selected_app() {
         return;
     }
     const AppModule& module = module_for(app_shell.selected().id);
+    weather_set_network_active(false);
     const esp_err_t result = module.start();
-    if (result != ESP_OK) return;
+    if (result != ESP_OK) {
+        weather_set_network_active(wifi_session_active && snapshot.settings.wifi_enabled);
+        return;
+    }
     app_shell.enter(module.descriptor.id);
     update_gps_lifecycle();
     render_current();
@@ -518,6 +601,34 @@ void apply_network_settings() {
         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 }
 
+lv_display_rotation_t panel_rotation(DisplayOrientation orientation) {
+    switch (orientation) {
+        case DisplayOrientation::LANDSCAPE: return LV_DISPLAY_ROTATION_90;
+        case DisplayOrientation::PORTRAIT_REVERSED: return LV_DISPLAY_ROTATION_180;
+        case DisplayOrientation::LANDSCAPE_REVERSED: return LV_DISPLAY_ROTATION_270;
+        default: return LV_DISPLAY_ROTATION_0;
+    }
+}
+
+void apply_display_orientation() {
+    // The camera owns the panel until its preview worker stops.
+    if (snapshot.page == AppPage::CAMERA) return;
+    const lv_display_rotation_t rotation = panel_rotation(snapshot.settings.display_orientation);
+    if (rotation == display_get_rotation()) return;
+    static uint32_t last_failure;
+    const uint32_t current_ms = now_ms();
+    if (last_failure && current_ms - last_failure < 300) return;
+    const esp_err_t result = display_set_rotation(rotation);
+    if (result != ESP_OK) {
+        last_failure = current_ms;
+        ESP_LOGW(TAG, "display orientation: %s", esp_err_to_name(result));
+        return;
+    }
+    last_failure = 0;
+    ++ui_status_revision;
+    if (snapshot.page == AppPage::GALLERY) gallery_relayout();
+}
+
 void modify_selected_setting() {
     const Settings base = app_settings_copy();
     snapshot.settings = base;
@@ -536,9 +647,8 @@ void modify_selected_setting() {
             display_set_brightness(snapshot.settings.brightness);
             break;
         case SETTING_DISPLAY_ROTATION:
-            snapshot.settings.display_rotation_180 =
-                !snapshot.settings.display_rotation_180;
-            display_set_rotation_180(snapshot.settings.display_rotation_180);
+            snapshot.settings.display_orientation = static_cast<DisplayOrientation>(
+                (static_cast<uint8_t>(snapshot.settings.display_orientation) + 1) % 4);
             break;
         case SETTING_GPS_RATE:
             snapshot.settings.gps_update_hz = next_option(snapshot.settings.gps_update_hz,
@@ -564,6 +674,8 @@ void modify_selected_setting() {
     if (app_storage_apply_patch(base, snapshot.settings, network_changed) != ESP_OK) {
         snapshot.settings = base;
         ESP_LOGW(TAG, "setting save failed");
+    } else if (base.display_orientation != snapshot.settings.display_orientation) {
+        apply_display_orientation();
     }
 }
 
@@ -735,10 +847,21 @@ void button_nas_module(button_event_t event) {
     }
 }
 
+
 void button_camera_module(button_event_t event) {
     if (event == BUTTON_EVENT_DOUBLE) go_home();
 }
 
+void button_bambu_module(button_event_t event) {
+    if (event == BUTTON_EVENT_SHORT) {
+        bambu_panel ^= 1;
+        render_current();
+    } else if (event == BUTTON_EVENT_LONG) {
+        bambu_cloud_refresh();
+    } else if (event == BUTTON_EVENT_DOUBLE) {
+        go_home();
+    }
+}
 
 void render_or_publish(uint32_t current_ms, bool refresh_due) {
     if (refresh_due) render_current();
@@ -811,6 +934,11 @@ void update_camera_module(uint32_t current_ms) {
     if (current_ms - last_publish_ms >= 250) publish_snapshot();
 }
 
+void update_bambu_module(uint32_t current_ms) {
+    render_or_publish(current_ms, last_rendered_status_revision != ui_status_revision ||
+                                  last_rendered_bambu_revision != bambu_cloud_revision());
+}
+
 // Keep the Settings copy off app_main's permanent frame: button callbacks and
 // NVS writes share its 8 KiB task stack. Do not inline this uncommon save path.
 [[gnu::noinline]] void persist_last_wifi_profile(uint8_t index) {
@@ -844,7 +972,7 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(app_storage_load(snapshot.settings));
     app_snapshot_update(snapshot);
     ESP_ERROR_CHECK(display_init());
-    ESP_ERROR_CHECK(display_set_rotation_180(snapshot.settings.display_rotation_180));
+    ESP_ERROR_CHECK(display_set_rotation(panel_rotation(snapshot.settings.display_orientation)));
     ESP_ERROR_CHECK(app_ui_init());
     ESP_ERROR_CHECK(display_set_brightness(snapshot.settings.brightness));
     ESP_ERROR_CHECK(camera_app_init(snapshot.settings));
@@ -861,10 +989,11 @@ extern "C" void app_main() {
     });
     ESP_ERROR_CHECK(weather_init(snapshot.settings));
     ESP_ERROR_CHECK(nas_monitor_init(snapshot.settings));
+    const auto bambu_result = bambu_cloud_init();
+    if (bambu_result != ESP_OK) ESP_LOGW(TAG, "Bambu Cloud: %s", esp_err_to_name(bambu_result));
 
     app_shell.begin(kAppDescriptors.data(), kAppDescriptors.size());
     last_activity_ms = now_ms();
-    boot_location_acquired = snapshot.settings.location_valid;
     render_current();
     update_gps_lifecycle();
     next_clock_wifi_refresh_ms = now_ms();
@@ -893,17 +1022,20 @@ extern "C" void app_main() {
             nas_monitor_set_settings(snapshot.settings);
             camera_app_set_settings(snapshot.settings);
             if (!screen_asleep) display_set_brightness(snapshot.settings.brightness);
-            display_set_rotation_180(snapshot.settings.display_rotation_180);
+
             gps_set_update_rate(snapshot.settings.gps_update_hz);
-            weather_set_location(snapshot.settings.latitude, snapshot.settings.longitude,
+            weather_set_location(snapshot.settings.location_valid,
+                                 snapshot.settings.latitude, snapshot.settings.longitude,
                                  snapshot.settings.district);
             bms_history_set_settings(snapshot.settings);
             if (network_settings_changed) apply_network_settings();
             ++ui_status_revision;
         }
 
+        apply_display_orientation();
         const uint32_t gps_revision = gps_state_revision();
-        if (gps_revision != snapshot.gps_revision) {
+        const bool gps_changed = gps_revision != snapshot.gps_revision;
+        if (gps_changed) {
             snapshot.gps = gps_state_copy();
             snapshot.gps_revision = gps_revision;
         }
@@ -911,6 +1043,9 @@ extern "C" void app_main() {
         if (weather_revision != snapshot.weather_revision) {
             snapshot.weather = weather_state_copy();
             snapshot.weather_revision = weather_revision;
+            if (snapshot.weather.district[0] &&
+                std::strcmp(snapshot.weather.district, snapshot.settings.district) != 0)
+                save_weather_district();
         }
         const uint32_t nas_revision = nas_monitor_state_revision();
         if (nas_revision != snapshot.nas_revision) {
@@ -939,7 +1074,9 @@ extern "C" void app_main() {
             snapshot.settings.wifi_last_success_index != last_success_profile) {
             persist_last_wifi_profile(last_success_profile);
         }
-        if (snapshot.wifi_connected && !wifi_was_connected) weather_request_refresh();
+        if (snapshot.wifi_connected && !wifi_was_connected &&
+            current_module().network_policy == AppNetworkPolicy::CLOCK_REFRESH)
+            weather_request_refresh();
         wifi_was_connected = snapshot.wifi_connected;
         snapshot.ble_connected = next_ble_connected;
         const uint32_t bms_revision = bms_ble_data_revision();
@@ -947,15 +1084,8 @@ extern "C" void app_main() {
             bms_ble_data_copy(snapshot.bms, &snapshot.bms_revision);
         }
 
-        if (!boot_location_acquired && snapshot.gps.has_fix) {
-            boot_location_acquired = true;
-            snapshot.settings.location_valid = true;
-            snapshot.settings.latitude = snapshot.gps.latitude;
-            snapshot.settings.longitude = snapshot.gps.longitude;
-            weather_set_location(snapshot.gps.latitude, snapshot.gps.longitude,
-                                 snapshot.settings.district);
-            update_gps_lifecycle();
-        }
+        if (gps_changed && weather_position_moved(snapshot.gps, snapshot.settings))
+            save_weather_position(current_ms);
 
         update_wireless_lifecycle(current_ms);
         current_module().update(current_ms);

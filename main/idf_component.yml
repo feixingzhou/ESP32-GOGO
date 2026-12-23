@@ -5,5 +5,8 @@ dependencies:
   lvgl/lvgl: "9.5.0"
   joltwallet/littlefs: "^1.22.3"
   espressif/cjson: "*"
-  espressif/esp_websocket_client: "^1.4.0"
+  espressif/esp_websocket_client:
+    git: "https://github.com/espressif/esp-protocols.git"
+    path: "components/esp_websocket_client"
+    version: "25129502bb11a0b8328b41bc20e656de1eea1def"
   espressif/esp32-camera: "^2.0.0"

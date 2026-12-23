@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import argparse
+import re
 import struct
+import zlib
 from pathlib import Path
 
 from PIL import Image, ImageEnhance
@@ -11,12 +14,37 @@ from PIL import Image, ImageEnhance
 
 WIDTH = 230
 HEIGHT = 164
-NAMES = (
-    "sunny", "cloudy", "rain", "thunder", "fog", "snow",
-    "sunny_1", "sunny_2", "sunny_3", "cloudy_1", "cloudy_2",
-    "rain_1", "rain_2", "thunder_1", "thunder_2", "fog_1", "fog_2",
-    "snow_1",
-)
+HEADER = b"R565" + struct.pack("<HHBBH", WIDTH, HEIGHT, 1, 0, 0)
+ROOT = Path(__file__).resolve().parents[2]
+MEDIA_DIR = ROOT / "data/weather"
+
+
+def active_names() -> tuple[str, ...]:
+    manifest = (ROOT / "components/ui/weather_variants.inc").read_text(encoding="utf-8")
+    names = []
+    for group, variants in re.findall(r"^WEATHER_GROUP\((\w+), ([0-9, ]+)\)$", manifest, re.M):
+        names.extend(f"{group}_{photo}" if photo else group
+                     for photo in map(int, variants.split(",")))
+    if not names or len(set(names)) != len(names) or max(map(len, names)) >= 12:
+        raise ValueError("Invalid weather photo manifest")
+    return tuple(names)
+
+
+def pack_refresh(names: tuple[str, ...], output: Path) -> None:
+    """Bundle active variants so 16 MB boards can upgrade with only app-flash."""
+    offset = 8 + 20 * len(names)
+    table = bytearray(struct.pack("<4sI", b"WXPK", len(names)))
+    payload = bytearray()
+    for name in names:
+        image = (MEDIA_DIR / f"{name}.r565").read_bytes()
+        if image[:12] != HEADER or len(image) != 12 + WIDTH * HEIGHT * 2:
+            raise ValueError(f"Unexpected R565 format: {name}")
+        encoded = zlib.compress(image[12:], level=9)
+        table.extend(struct.pack("<12sII", name.encode("ascii"), offset, len(encoded)))
+        payload.extend(encoded)
+        offset += len(encoded)
+    output.write_bytes(table + payload)
+    print(f"Packed {len(names)} weather variants ({offset} bytes)")
 
 
 def cover(source: Image.Image) -> Image.Image:
@@ -43,18 +71,33 @@ def rgb565_le(image: Image.Image) -> bytes:
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("images", nargs="*", metavar="NAME=SOURCE",
+                        help="Replace selected variants from individual photos")
+    parser.add_argument("--pack", action="store_true", help="Package refreshed variants for 16 MB firmware")
+    args = parser.parse_args()
+    names = active_names()
     source_dir = Path(__file__).resolve().parent / "weather-source"
-    output_dir = root / "data" / "weather"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    header = b"R565" + struct.pack("<HHBBH", WIDTH, HEIGHT, 1, 0, 0)
-    for name in NAMES:
-        source_path = source_dir / f"{name}.png"
+    sources = []
+    for mapping in args.images:
+        name, sep, path = mapping.partition("=")
+        if not sep or name not in names or not path:
+            parser.error(f"Expected a known weather variant and source path: {mapping}")
+        sources.append((name, Path(path)))
+    if not sources and not args.pack:
+        sources = [(name, source_dir / f"{name}.png") for name in names
+                   if (source_dir / f"{name}.png").is_file()]
+        if not sources:
+            parser.error("Provide NAME=SOURCE mappings or add named PNGs to weather-source.")
+    for name, source_path in sources:
         with Image.open(source_path) as source:
             image = cover(source)
-        output_path = output_dir / f"{name}.r565"
-        output_path.write_bytes(header + rgb565_le(image))
-        print(f"Wrote {output_path.relative_to(root)} ({output_path.stat().st_size} bytes)")
+        output_path = MEDIA_DIR / f"{name}.r565"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(HEADER + rgb565_le(image))
+        print(f"Wrote {output_path.relative_to(ROOT)} ({output_path.stat().st_size} bytes)")
+    if args.pack:
+        pack_refresh(names, ROOT / "components/ui/weather_refresh.pack")
 
 
 if __name__ == "__main__":

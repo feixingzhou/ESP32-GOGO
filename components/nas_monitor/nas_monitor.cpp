@@ -1,5 +1,6 @@
 #include "nas_monitor.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +27,8 @@ constexpr size_t kMaxSampleBytes = 2048;
 constexpr uint32_t kHeartbeatIntervalMs = 60000;
 constexpr uint32_t kIdlePollMs = 1000;
 constexpr uint32_t kActivePollMs = 250;
+constexpr uint32_t kFirstStartRetryMs = 2000;
+constexpr uint32_t kMaxStartRetryMs = 30000;
 
 SemaphoreHandle_t mutex;
 TaskHandle_t task_handle;
@@ -33,6 +36,7 @@ esp_websocket_client_handle_t client;
 Settings settings;
 NasState state;
 std::atomic_bool active;
+std::atomic_bool transport_busy;
 std::atomic_uint32_t revision;
 std::atomic_uint32_t settings_generation{1};
 uint32_t client_generation;
@@ -85,9 +89,11 @@ void normalize_uri(const char (&source)[160], char (&destination)[224]) {
 
 void publish(const NasState& next) {
     xSemaphoreTake(mutex, portMAX_DELAY);
+    const bool samples_resumed = next.valid && !state.valid;
     state = next;
     xSemaphoreGive(mutex);
     revision.fetch_add(1, std::memory_order_relaxed);
+    if (samples_resumed) ESP_LOGI(TAG, "Receiving valid NAS samples");
 }
 
 void parse_sample(const char* payload, size_t length) {
@@ -191,7 +197,8 @@ void consume_event(const NasEvent& queued) {
         publish(next);
         return;
     }
-    if (id == WEBSOCKET_EVENT_DISCONNECTED) {
+    if (id == WEBSOCKET_EVENT_DISCONNECTED || id == WEBSOCKET_EVENT_CLOSED ||
+        id == WEBSOCKET_EVENT_FINISH) {
         sample_received = 0;
         sample_open = false;
         next.connected = false;
@@ -237,7 +244,9 @@ void consume_event(const NasEvent& queued) {
 }
 
 void event(void* context, esp_event_base_t, int32_t id, void* raw) {
-    if (id != WEBSOCKET_EVENT_CONNECTED && id != WEBSOCKET_EVENT_DISCONNECTED && id != WEBSOCKET_EVENT_DATA) return;
+    if (id != WEBSOCKET_EVENT_CONNECTED && id != WEBSOCKET_EVENT_DISCONNECTED &&
+        id != WEBSOCKET_EVENT_CLOSED && id != WEBSOCKET_EVENT_FINISH &&
+        id != WEBSOCKET_EVENT_DATA) return;
     NasEvent queued = {};
     queued.id = id;
     queued.generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
@@ -259,9 +268,10 @@ void event(void* context, esp_event_base_t, int32_t id, void* raw) {
 
 void drop() {
     if (!client) return;
-    esp_websocket_client_stop(client);
+    // Destroy joins a running client and also handles a failed start.
     esp_websocket_client_destroy(client);
     client = nullptr;
+    transport_busy = false;
     xQueueReset(event_queue);
     sample_received = 0;
     sample_open = false;
@@ -269,6 +279,9 @@ void drop() {
 
 void worker(void*) {
     uint32_t last_heartbeat_ms = 0;
+    uint32_t retry_generation = 0;
+    uint32_t last_start_failure_ms = 0;
+    uint32_t start_retry_ms = 0;
     for (;;) {
         Settings current;
         xSemaphoreTake(mutex, portMAX_DELAY);
@@ -285,6 +298,10 @@ void worker(void*) {
 
         const bool wanted = active && configured(current) &&
                             network_sta_connected() && network_sta_dns_ready();
+        if (!wanted || retry_generation != wanted_generation) {
+            retry_generation = wanted_generation;
+            start_retry_ms = 0;
+        }
         if (!wanted) {
             drop();
             NasState next = nas_monitor_state_copy();
@@ -298,7 +315,13 @@ void worker(void*) {
             continue;
         }
 
-        if (!client) {
+        const uint32_t before_start_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+        if (!client && (!start_retry_ms || before_start_ms - last_start_failure_ms >= start_retry_ms)) {
+            transport_busy = true;
+            if (!active) {
+                transport_busy = false;
+                continue;
+            }
             client_generation = wanted_generation;
             char uri[224];
             normalize_uri(current.nas_url, uri);
@@ -307,21 +330,51 @@ void worker(void*) {
             config.username = current.nas_username;
             config.password = current.nas_password;
             config.crt_bundle_attach = esp_crt_bundle_attach;
-            config.ping_interval_sec = 60;
+            config.ping_interval_sec = 25;
+            config.enable_close_reconnect = true;
             config.network_timeout_ms = 12000;
             config.reconnect_timeout_ms = 10000;
             config.task_stack = 8192;
             client = esp_websocket_client_init(&config);
+            esp_err_t result = ESP_ERR_NO_MEM;
             if (client) {
-                esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY,
-                                              event, reinterpret_cast<void*>(static_cast<uintptr_t>(client_generation)));
-                if (esp_websocket_client_start(client) != ESP_OK) drop();
+                result = esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, event,
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(client_generation)));
+                if (result == ESP_OK) result = esp_websocket_client_start(client);
+            }
+            if (result == ESP_OK) {
+                start_retry_ms = 0;
+            } else {
+                drop();
+                transport_busy = false;
+                last_start_failure_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                start_retry_ms = start_retry_ms ? std::min(start_retry_ms * 2, kMaxStartRetryMs)
+                                               : kFirstStartRetryMs;
+                ESP_LOGW(TAG, "WebSocket start: %s, retry in %lu ms; largest internal/PSRAM block %zu/%zu",
+                         esp_err_to_name(result), static_cast<unsigned long>(start_retry_ms),
+                         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             }
         }
 
         NasEvent queued;
+        bool send_initial_heartbeat = false;
         while (xQueueReceive(event_queue, &queued, 0) == pdTRUE) {
-            if (active && queued.generation == settings_generation.load()) consume_event(queued);
+            if (!active || queued.generation != settings_generation.load()) continue;
+            consume_event(queued);
+            if (queued.id == WEBSOCKET_EVENT_CONNECTED) {
+                ESP_LOGI(TAG, "WebSocket connected; waiting for NAS samples");
+                send_initial_heartbeat = true;
+            } else if (queued.id == WEBSOCKET_EVENT_DISCONNECTED ||
+                       queued.id == WEBSOCKET_EVENT_CLOSED) {
+                ESP_LOGI(TAG, "WebSocket disconnected; reconnect scheduled");
+                send_initial_heartbeat = false;
+            } else if (queued.id == WEBSOCKET_EVENT_FINISH) {
+                // A terminated task leaves a handle behind. Recreate it on the next pass.
+                ESP_LOGW(TAG, "WebSocket task ended; restarting connection");
+                drop();
+                break;
+            }
         }
 
         const uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -331,19 +384,20 @@ void worker(void*) {
             publish(current_state);
         }
         if (current_state.connected && now_ms - last_sample_ms >= 12000) {
+            ESP_LOGW(TAG, "Timed out waiting for NAS samples; reconnecting");
             drop();
             current_state.connected = current_state.valid = false;
             publish(current_state);
         }
         if (client && esp_websocket_client_is_connected(client) &&
-            now_ms - last_heartbeat_ms >= kHeartbeatIntervalMs) {
+            (send_initial_heartbeat || now_ms - last_heartbeat_ms >= kHeartbeatIntervalMs)) {
             static constexpr char kHeartbeat[] = "{\"type\":\"heartbeat\"}";
             esp_websocket_client_send_text(client, kHeartbeat,
                                            sizeof(kHeartbeat) - 1,
                                            pdMS_TO_TICKS(1000));
             last_heartbeat_ms = now_ms;
         }
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kActivePollMs));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(client ? kActivePollMs : kIdlePollMs));
     }
 }
 }  // namespace
@@ -394,5 +448,7 @@ NasState nas_monitor_state_copy() {
     xSemaphoreGive(mutex);
     return copy;
 }
+
+bool nas_monitor_transport_idle() { return !transport_busy; }
 
 uint32_t nas_monitor_state_revision() { return revision.load(); }

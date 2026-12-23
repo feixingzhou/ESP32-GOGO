@@ -1,5 +1,7 @@
 #include "app_ui.h"
+#include "app_shell.h"
 #include "ui_layout.h"
+#include "bambu_cloud.h"
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -9,6 +11,7 @@
 #include <lvgl.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -17,15 +20,23 @@
 #include <iterator>
 #include <type_traits>
 
+#ifdef GOGO_EMBED_WEATHER_REFRESH
+#include <zlib.h>
+extern const uint8_t weather_pack_start[] asm("_binary_weather_refresh_pack_start");
+extern const uint8_t weather_pack_end[] asm("_binary_weather_refresh_pack_end");
+#endif
+
 #include "display.h"
 
 LV_FONT_DECLARE(lv_font_jkbms_12)
 LV_FONT_DECLARE(lv_font_jkbms_16)
+LV_FONT_DECLARE(lv_font_launcher_16)
 LV_FONT_DECLARE(lv_font_manrope_12)
 LV_FONT_DECLARE(lv_font_manrope_20)
 LV_FONT_DECLARE(lv_font_manrope_48)
 LV_FONT_DECLARE(lv_font_manrope_72)
 LV_FONT_DECLARE(lv_font_dashboard_time_48)
+LV_FONT_DECLARE(lv_font_dashboard_time_18)
 LV_FONT_DECLARE(lv_font_dashboard_speed_72)
 LV_FONT_DECLARE(lv_font_dashboard_power_40)
 LV_FONT_DECLARE(lv_font_dashboard_metric_20)
@@ -54,8 +65,10 @@ struct ClockView {
   float weatherTemperatureC = 0.0f;
   uint8_t weatherHumidity = 0;
   uint8_t weatherCode = 0;
+  uint32_t weatherUpdatedEpoch = 0;
   float weatherApparentC = 0.0f;
   float weatherWindGustKmh = 0.0f;
+  float weatherWindSpeedKmh = 0.0f;
   float weatherPressureHpa = 0.0f;
   float weatherVisibilityKm = 0.0f;
   int16_t weatherUsAqi = -1;
@@ -64,7 +77,7 @@ struct ClockView {
   uint8_t weatherRainProbability[APP_WEATHER_HOURS]{};
   float weatherRainMm[APP_WEATHER_HOURS]{};
   bool weatherRainVisible = false;
-  const char* weatherDistrict = "";
+  char weatherDistrict[64]{};
   bool wifiConnected = false;
   bool gpsActive = false;
 };
@@ -175,7 +188,7 @@ constexpr UiColor C_RED{0xFF241A};
 constexpr UiColor C_BLUE{0x1C8FFF};
 constexpr UiColor C_DOT_INACTIVE{0x6E6E6E};
 
-enum class Page : uint8_t { NONE, HOME, INSTRUMENT, BMS, CELLS, GPS, SETTINGS, NAS };
+enum class Page : uint8_t { NONE, HOME, INSTRUMENT, BMS, CELLS, GPS, SETTINGS, NAS, BAMBU, BAMBU_DETAIL };
 enum class WeatherIcon : uint8_t {
   SUN, PARTLY, CLOUD, FOG, DRIZZLE, RAIN, SNOW, SHOWERS, SNOW_SHOWERS, THUNDER
 };
@@ -216,6 +229,18 @@ int32_t keyHoldValue = -1;
 int32_t keyHoldLongValue = 0;
 
 #include "ui_fwd.h"
+struct WeatherBackdrop {
+  uint8_t code = 0xff;
+  uint8_t variant = 0xff;
+  uint32_t epoch = 0;
+};
+
+struct RollingText {
+  lv_obj_t* label[2]{};
+  uint8_t front = 0;
+  int height = 0;
+};
+
 struct HomeUi {
   lv_obj_t* screen = nullptr;
   lv_obj_t* statusWifi = nullptr;
@@ -226,6 +251,7 @@ struct HomeUi {
   lv_obj_t* mediaPanel = nullptr;
   lv_obj_t* media = nullptr;
   lv_obj_t* time = nullptr;
+  RollingText seconds[2];
   lv_obj_t* location = nullptr;
   lv_obj_t* weatherIcon = nullptr;
   lv_obj_t* temperature = nullptr;
@@ -244,7 +270,11 @@ struct HomeUi {
   lv_obj_t* launcherName[3]{};
   lv_obj_t* launcherHint[3]{};
   uint16_t* mediaPixels = nullptr;
-  uint8_t mediaCode = 0xFF;
+  WeatherBackdrop backdrop;
+  uint32_t weatherRevision = 0;
+  bool weatherSampled = false;
+  bool wifiConnected = false;
+  bool gpsActive = false;
   uint8_t iconCode = 0xFF;
   bool launcherVisible = false;
   uint8_t launcherSelected = 0xFF;
@@ -460,7 +490,7 @@ uint16_t* allocCanvasPixels(size_t width, size_t height, const char* name) {
 lv_obj_t* createScreen() {
   lv_obj_t* screen = lv_obj_create(nullptr);
   lv_obj_remove_style_all(screen);
-  lv_obj_set_size(screen, SCREEN_W, SCREEN_H);
+  lv_obj_set_size(screen, display_width(), display_height());
   lv_obj_set_style_bg_color(screen, C_BG, 0);
   lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
   lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
@@ -567,7 +597,7 @@ void updatePageIndicator(uint8_t selected, uint8_t count) {
   if (!pageIndicator) {
     pageIndicator = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(pageIndicator);
-    lv_obj_set_size(pageIndicator, SCREEN_W, SCREEN_H);
+    lv_obj_set_size(pageIndicator, LV_PCT(100), LV_PCT(100));
     lv_obj_clear_flag(pageIndicator, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(pageIndicator, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(pageIndicator, LV_OBJ_FLAG_HIDDEN);
@@ -585,7 +615,7 @@ void updatePageIndicator(uint8_t selected, uint8_t count) {
 
   selected = std::min<uint8_t>(selected, count - 1);
   const int span = (count - 1) * PAGE_DOT_GAP + 6;
-  const int start = (SCREEN_W - span) / 2;
+  const int start = (display_width() - span) / 2;
   lv_obj_remove_flag(pageIndicator, LV_OBJ_FLAG_HIDDEN);
   for (uint8_t i = 0; i < MAX_PAGE_DOTS; ++i) {
     lv_obj_t* dot = pageDots[i];
@@ -595,7 +625,7 @@ void updatePageIndicator(uint8_t selected, uint8_t count) {
     }
     const bool isSelected = i == selected;
     lv_obj_remove_flag(dot, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_pos(dot, start + i * PAGE_DOT_GAP, PAGE_DOT_Y + 1);
+    lv_obj_set_pos(dot, start + i * PAGE_DOT_GAP, display_height() - (SCREEN_H - PAGE_DOT_Y - 1));
     lv_obj_set_size(dot, 6, 6);
     lv_obj_set_style_bg_color(dot, isSelected ? C_WHITE : C_DOT_INACTIVE, 0);
     lv_obj_set_style_bg_opa(dot, isSelected ? LV_OPA_COVER : LV_OPA_50, 0);
@@ -633,7 +663,7 @@ void updateStatusBar(const char* title) {
   if (!statusBar.root) {
     statusBar.root = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(statusBar.root);
-    lv_obj_set_size(statusBar.root, SCREEN_W, 22);
+    lv_obj_set_size(statusBar.root, LV_PCT(100), 22);
     lv_obj_set_style_bg_color(statusBar.root, C_BG, 0);
     lv_obj_set_style_bg_opa(statusBar.root, LV_OPA_COVER, 0);
     lv_obj_clear_flag(statusBar.root, LV_OBJ_FLAG_SCROLLABLE);
@@ -653,6 +683,10 @@ void updateStatusBar(const char* title) {
     lv_label_set_text(statusBar.gps, LV_SYMBOL_GPS);
     lv_label_set_text(statusBar.ble, LV_SYMBOL_BLUETOOTH);
   }
+  const int width = display_width();
+  lv_obj_set_x(statusBar.wifi, width - 66);
+  lv_obj_set_x(statusBar.gps, width - 46);
+  lv_obj_set_x(statusBar.ble, width - 26);
   if (std::strcmp(statusBar.currentTitle, title) != 0) {
     const uint8_t next = statusBar.visibleTitle ^ 1;
     lv_label_set_text(statusBar.title[next], title);
@@ -676,6 +710,13 @@ void loadPage(lv_obj_t* screen, Page page, uint8_t selected, uint8_t count,
   // NAS has three physical screens under one AppPage. Do not suppress their
   // transition merely because the logical page category is unchanged.
   if (activePage == page && lv_screen_active() == screen) return;
+  static int previousWidth = 0;
+  if (previousWidth != display_width()) {
+    previousWidth = display_width();
+    lv_screen_load(screen);
+    activePage = page;
+    return;
+  }
   constexpr lv_screen_load_anim_t animation = LV_SCR_LOAD_ANIM_MOVE_LEFT;
   constexpr uint32_t animationDurationMs = 190;
   lv_screen_load_anim(screen, animation, animationDurationMs, 0, false);
@@ -742,7 +783,7 @@ void createKeyHoldIndicator() {
   // head and a 0.8 s long-press marker.  It is deliberately a bar, not an arc.
   keyHoldOverlay = lv_obj_create(lv_layer_top());
   lv_obj_remove_style_all(keyHoldOverlay);
-  lv_obj_set_pos(keyHoldOverlay, 10, 311);
+  lv_obj_align(keyHoldOverlay, LV_ALIGN_BOTTOM_MID, 0, -1);
   lv_obj_set_size(keyHoldOverlay, 220, 8);
   lv_obj_clear_flag(keyHoldOverlay, LV_OBJ_FLAG_CLICKABLE);
 
@@ -847,6 +888,7 @@ void createHeader(lv_obj_t* screen, const char* title, uint8_t selected) {
   lv_label_set_text(ble, LV_SYMBOL_BLUETOOTH);
 }
 
+struct ChartRaster { lv_obj_t* object; uint16_t* pixels; int width; int height; };
 void drawPowerChart(bool valid);
 
 void createInstrument() {
@@ -960,32 +1002,29 @@ void createInstrument() {
   drawPowerChart(false);
 }
 
-void drawPowerChart(bool valid) {
-  if (!instrument.chartPixels) return;
-  fillCanvas(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H, rgb565(11, 11, 12));
+void paintInstrumentPower(const ChartRaster& raster, const float* history, uint8_t count,
+                          bool valid, int plotLeft, int plotTop, int plotBottom, int plotRight) {
+  if (!raster.pixels || !raster.object) return;
+  fillCanvas(raster.pixels, raster.width, raster.height, rgb565(11, 11, 12));
   constexpr float outputLimit = -2200.0f;
   constexpr float chargeLimit = 1500.0f;
-  constexpr int plotLeft = 5;
-  constexpr int plotRight = 217;
-  constexpr int plotTop = 26;
-  constexpr int plotBottom = 91;
-  constexpr int zeroY = plotTop + int(lroundf(
+  const int zeroY = plotTop + int(lroundf(
       (-outputLimit) / (chargeLimit - outputLimit) * (plotBottom - plotTop)));
   auto mapY = [=](float value) {
     return plotTop + int(lroundf((constrain(value, outputLimit, chargeLimit) - outputLimit) /
                                  (chargeLimit - outputLimit) * (plotBottom - plotTop)));
   };
-  for (int x : {plotLeft, 75, 145, 215}) {
-    drawLine(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H,
+  for (int x : {plotLeft, plotLeft + (plotRight - plotLeft - 2) / 3,
+                plotLeft + 2 * ((plotRight - plotLeft - 2) / 3), plotRight - 2}) {
+    drawLine(raster.pixels, raster.width, raster.height,
              x, plotTop, x, plotBottom, rgb565(29, 29, 31));
   }
-  drawLine(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H,
+  drawLine(raster.pixels, raster.width, raster.height,
            plotLeft, zeroY, plotRight, zeroY, rgb565(46, 46, 50));
-  if (!valid || instrument.historyCount < 2) {
-    lv_obj_invalidate(instrument.chart);
+  if (!valid || count < 2) {
+    lv_obj_invalidate(raster.object);
     return;
   }
-  const uint8_t count = instrument.historyCount;
   const uint8_t offset = POWER_HISTORY_POINTS - count;
   for (uint8_t segment = 0; segment + 1 < count; ++segment) {
     const int x0 = plotLeft + lroundf((offset + segment) *
@@ -994,8 +1033,8 @@ void drawPowerChart(bool valid) {
     const int x1 = plotLeft + lroundf((offset + segment + 1) *
                                      (plotRight - plotLeft) /
                                      float(POWER_HISTORY_POINTS - 1));
-    const float v0 = constrain(instrument.history[segment], outputLimit, chargeLimit);
-    const float v1 = constrain(instrument.history[segment + 1], outputLimit, chargeLimit);
+    const float v0 = constrain(history[segment], outputLimit, chargeLimit);
+    const float v1 = constrain(history[segment + 1], outputLimit, chargeLimit);
     const int y0 = mapY(v0);
     const int y1 = mapY(v1);
     for (int x = x0; x <= x1; ++x) {
@@ -1011,14 +1050,14 @@ void drawPowerChart(bool valid) {
         const float strength = (distance - abs(zeroY - fillY) + 1) /
                                float(std::max(1, distance + 1));
         const uint8_t alpha = 34 + static_cast<uint8_t>(184 * strength);
-        uint16_t& pixel = instrument.chartPixels[fillY * POWER_CHART_W + x];
+        uint16_t& pixel = raster.pixels[fillY * raster.width + x];
         pixel = blend565(pixel, color, alpha);
       }
-      setPixel(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H, x, y - 1, color);
-      setPixel(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H, x, y, color);
-      setPixel(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H, x, y + 1, color);
+      setPixel(raster.pixels, raster.width, raster.height, x, y - 1, color);
+      setPixel(raster.pixels, raster.width, raster.height, x, y, color);
+      setPixel(raster.pixels, raster.width, raster.height, x, y + 1, color);
     }
-    drawSoftLine(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H,
+    drawSoftLine(raster.pixels, raster.width, raster.height,
                  static_cast<float>(x0), static_cast<float>(y0),
                  static_cast<float>(x1), static_cast<float>(y1),
                  powerChartColor((v0 + v1) * 0.5f));
@@ -1026,17 +1065,23 @@ void drawPowerChart(bool valid) {
   const int endX = plotLeft + lroundf((offset + count - 1) *
                                      (plotRight - plotLeft) /
                                      float(POWER_HISTORY_POINTS - 1));
-  const float endPower = instrument.history[count - 1];
+  const float endPower = history[count - 1];
   const int endY = mapY(endPower);
   for (int yy = -3; yy <= 3; ++yy) {
     for (int xx = -3; xx <= 3; ++xx) {
       if (xx * xx + yy * yy <= 9) {
-        setPixel(instrument.chartPixels, POWER_CHART_W, POWER_CHART_H,
+        setPixel(raster.pixels, raster.width, raster.height,
                  endX + xx, endY + yy, powerChartColor(endPower));
       }
     }
   }
-  lv_obj_invalidate(instrument.chart);
+  lv_obj_invalidate(raster.object);
+}
+
+
+void drawPowerChart(bool valid) {
+  paintInstrumentPower({instrument.chart, instrument.chartPixels, POWER_CHART_W, POWER_CHART_H},
+                       instrument.history, instrument.historyCount, valid, 5, 26, 91, 217);
 }
 
 
@@ -1252,10 +1297,11 @@ void lvglUiShowSettings(const SettingsMenuItem* items, uint8_t itemCount,
     lv_obj_set_style_outline_color(settingsUi.rows[row], C_GREEN, 0);
   }
   const bool addressDetails = wifiInfo && strncmp(wifiInfo, "IPv4 ", 5) == 0;
+  const bool compactAddress = addressDetails && std::strstr(wifiInfo, "获取中") == nullptr;
   lv_obj_set_style_text_font(settingsUi.wifi,
-                             addressDetails ? &lv_font_montserrat_8
+                             compactAddress ? &lv_font_montserrat_8
                                             : &lv_font_jkbms_12, 0);
-  lv_obj_set_style_text_line_space(settingsUi.wifi, addressDetails ? 3 : 0, 0);
+  lv_obj_set_style_text_line_space(settingsUi.wifi, compactAddress ? 3 : 0, 0);
   lv_label_set_text(settingsUi.wifi,
                     (addressDetails || uiFontSupports(wifiInfo))
                         ? wifiInfo : "WiFi 已配置");
@@ -1326,6 +1372,22 @@ const char* sleepText(uint32_t seconds) {
   }
 }
 
+void formatClockDistrict(const char* district, char (&text)[64]) {
+  strlcpy(text, std::strcmp(district, "GPS") == 0 ? "当前位置" : district, sizeof(text));
+  size_t length = std::strlen(text);
+  while (length && text[length - 1] == ' ') --length;
+  constexpr char suffix[] = "district";
+  constexpr size_t suffixLength = sizeof(suffix) - 1;
+  if (length >= suffixLength &&
+      (length == suffixLength || text[length - suffixLength - 1] == ' ') &&
+      std::equal(text + length - suffixLength, text + length, suffix,
+                 [](unsigned char a, char b) { return std::tolower(a) == b; })) {
+    length -= suffixLength;
+    while (length && text[length - 1] == ' ') --length;
+  }
+  text[length] = '\0';
+}
+
 ClockView toUiClock(const AppSnapshot& snapshot) {
   ClockView view;
   const time_t now = time(nullptr);
@@ -1354,8 +1416,10 @@ ClockView toUiClock(const AppSnapshot& snapshot) {
   view.weatherTemperatureC = weather.temperature_c;
   view.weatherHumidity = weather.humidity;
   view.weatherCode = weather.weather_code;
+  view.weatherUpdatedEpoch = weather.updated_epoch;
   view.weatherApparentC = weather.apparent_temperature_c;
   view.weatherWindGustKmh = weather.wind_gust_kmh;
+  view.weatherWindSpeedKmh = weather.wind_speed_kmh;
   view.weatherPressureHpa = weather.surface_pressure_hpa;
   view.weatherVisibilityKm = weather.visibility_km;
   view.weatherUsAqi = weather.us_aqi;
@@ -1366,7 +1430,7 @@ ClockView toUiClock(const AppSnapshot& snapshot) {
     view.weatherRainProbability[index] = weather.hourly_precipitation_probability[index];
     view.weatherRainMm[index] = weather.hourly_precipitation_mm[index];
   }
-  view.weatherDistrict = weather.district;
+  formatClockDistrict(weather.district, view.weatherDistrict);
   view.weatherRainVisible = snapshot.weather_rain_visible;
   view.wifiConnected = snapshot.wifi_connected;
   view.gpsActive = snapshot.gps.valid;
@@ -1553,22 +1617,22 @@ void pushNasNetwork(uint32_t down, uint32_t up) {
   nasUi.upHistory[POWER_HISTORY_POINTS - 1] = up;
 }
 
-void drawNasChart() {
-  if (!nasUi.chartPixels || !nasUi.chart) return;
-  fillCanvas(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, rgb565(11, 11, 12));
+void paintNasNetwork(const ChartRaster& raster, int plotTop) {
+  if (!raster.pixels || !raster.object) return;
+  fillCanvas(raster.pixels, raster.width, raster.height, rgb565(11, 11, 12));
   constexpr int plotLeft = 7;
-  constexpr int plotRight = POWER_CHART_W - 7;
-  constexpr int plotTop = 23;
-  constexpr int plotBottom = POWER_CHART_H - 8;
-  for (int x : {plotLeft, 75, 145, plotRight}) {
-    drawLine(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H,
+  const int plotRight = raster.width - 7;
+  const int plotBottom = raster.height - 8;
+  for (int x : {plotLeft, raster.width == POWER_CHART_W ? 75 : plotLeft + (plotRight - plotLeft) / 3,
+                raster.width == POWER_CHART_W ? 145 : plotLeft + 2 * (plotRight - plotLeft) / 3, plotRight}) {
+    drawLine(raster.pixels, raster.width, raster.height,
              x, plotTop, x, plotBottom, rgb565(29, 29, 31));
   }
   for (int y : {plotTop, (plotTop + plotBottom) / 2, plotBottom}) {
-    drawLine(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H,
+    drawLine(raster.pixels, raster.width, raster.height,
              plotLeft, y, plotRight, y, rgb565(29, 29, 31));
   }
-  if (nasUi.historyCount < 2) { lv_obj_invalidate(nasUi.chart); return; }
+  if (nasUi.historyCount < 2) { lv_obj_invalidate(raster.object); return; }
   // A single transfer burst used to set the scale for all 60 samples.  Once
   // the burst ended, normal traffic was drawn against that stale maximum and
   // looked like a flat line.  Use the most recent four samples as the target
@@ -1606,15 +1670,20 @@ void drawNasChart() {
     downYs[index] = mapY(nasUi.downHistory[index]);
     upYs[index] = mapY(nasUi.upHistory[index]);
   }
-  drawCurveShadow(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, downYs,
+  drawCurveShadow(raster.pixels, raster.width, raster.height, xs, downYs,
                   nasUi.historyCount, plotBottom, rgb565(28, 143, 255));
-  drawSmoothCurve(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, downYs,
+  drawSmoothCurve(raster.pixels, raster.width, raster.height, xs, downYs,
                   nasUi.historyCount, rgb565(28, 143, 255));
-  drawCurveShadow(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, upYs,
+  drawCurveShadow(raster.pixels, raster.width, raster.height, xs, upYs,
                   nasUi.historyCount, plotBottom, rgb565(0, 232, 74));
-  drawSmoothCurve(nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H, xs, upYs,
+  drawSmoothCurve(raster.pixels, raster.width, raster.height, xs, upYs,
                   nasUi.historyCount, rgb565(0, 232, 74));
-  lv_obj_invalidate(nasUi.chart);
+  lv_obj_invalidate(raster.object);
+}
+
+
+void drawNasChart() {
+  paintNasNetwork({nasUi.chart, nasUi.chartPixels, POWER_CHART_W, POWER_CHART_H}, 23);
 }
 
 void renderNasOverview(const NasState& nas, bool wifiConnected, uint32_t revision) {
@@ -1896,20 +1965,20 @@ void pushNasTrend(const NasState& nas) {
   nasTrend.history[2][NAS_TREND_HISTORY_POINTS - 1] = nas.cpu_temperature_c;
 }
 
-void drawNasTrend(uint8_t index, lv_color_t color) {
-  if (!nasTrend.pixels[index] || !nasTrend.chart[index]) return;
-  fillCanvas(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+void paintNasTrend(const ChartRaster& raster, uint8_t index, lv_color_t color) {
+  if (!raster.pixels || !raster.object) return;
+  fillCanvas(raster.pixels, raster.width, raster.height,
              rgb565(11, 11, 12));
   constexpr int left = 2;
-  constexpr int right = NAS_TREND_CHART_W - 3;
+  const int right = raster.width - 3;
   constexpr int top = 2;
-  constexpr int bottom = NAS_TREND_CHART_H - 3;
-  for (int x : {left, NAS_TREND_CHART_W / 2, right}) {
-    drawLine(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+  const int bottom = raster.height - 3;
+  for (int x : {left, raster.width / 2, right}) {
+    drawLine(raster.pixels, raster.width, raster.height,
              x, top, x, bottom, rgb565(29, 29, 31));
   }
   if (nasTrend.historyCount < 2) {
-    lv_obj_invalidate(nasTrend.chart[index]);
+    lv_obj_invalidate(raster.object);
     return;
   }
   float minimum = nasTrend.history[index][0];
@@ -1935,11 +2004,17 @@ void drawNasTrend(uint8_t index, lv_color_t color) {
     ys[point] = mapY(nasTrend.history[index][point]);
   }
   const uint16_t trace = lv_color_to_u16(color);
-  drawCurveShadow(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+  drawCurveShadow(raster.pixels, raster.width, raster.height,
                   xs, ys, nasTrend.historyCount, bottom, trace, 50);
-  drawSmoothCurve(nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H,
+  drawSmoothCurve(raster.pixels, raster.width, raster.height,
                   xs, ys, nasTrend.historyCount, trace);
-  lv_obj_invalidate(nasTrend.chart[index]);
+  lv_obj_invalidate(raster.object);
+}
+
+
+void drawNasTrend(uint8_t index, lv_color_t color) {
+  paintNasTrend({nasTrend.chart[index], nasTrend.pixels[index], NAS_TREND_CHART_W, NAS_TREND_CHART_H},
+                index, color);
 }
 
 void formatNasBytes(char* text, size_t textSize, uint64_t bytes) {
@@ -2047,13 +2122,29 @@ void renderNas(const NasState& nas, bool wifiConnected, uint32_t revision,
 
 }  // namespace
 
+namespace {
+
+#include "ui_landscape.cpp"
+#include "ui_bambu.cpp"
+
+const char* orientationText(DisplayOrientation orientation) {
+  switch (orientation) {
+    case DisplayOrientation::LANDSCAPE: return "横屏 90°";
+    case DisplayOrientation::PORTRAIT_REVERSED: return "竖屏 180°";
+    case DisplayOrientation::LANDSCAPE_REVERSED: return "横屏 270°";
+    default: return "竖屏 0°";
+  }
+}
+
+}  // namespace
+
 esp_err_t app_ui_init() {
   lvglUiInit();
   if (!ready) return ESP_ERR_INVALID_STATE;
   if (!lvgl_port_lock(100)) return ESP_ERR_TIMEOUT;
   createKeyHoldIndicator();
   lvgl_port_unlock();
-  app_ui_show_message("ESP32 GOGO", "启动中");
+  app_ui_show_message("ESP32-GOGO", "启动中");
   return ESP_OK;
 }
 
@@ -2069,28 +2160,33 @@ bool app_ui_render(const AppSnapshot& snapshot) {
   const UiBmsData bms = toUiBms(snapshot);
   const UiBmsData* bmsData = bms.valid && snapshot.ble_connected ? &bms : nullptr;
 
+  const bool landscape = display_width() > display_height();
   switch (snapshot.page) {
     case AppPage::CLOCK: {
       const ClockView clock = toUiClock(snapshot);
-      lvglUiShowClock(clock);
+      if (landscape) wideShowClock(clock, snapshot.weather_revision);
+      else lvglUiShowClock(clock, snapshot.weather_revision);
       break;
     }
     case AppPage::INSTRUMENT:
-      lvglUiShowInstrument(bmsData, runtimeGps, snapshot.bms_revision);
+      if (landscape) wideShowInstrument(bmsData, runtimeGps, snapshot.bms_revision);
+      else lvglUiShowInstrument(bmsData, runtimeGps, snapshot.bms_revision);
       break;
     case AppPage::BMS:
-      lvglUiShowBmsDetail(bmsData, snapshot.bms_revision);
+      if (landscape) wideShowBms(bmsData, snapshot.bms_revision);
+      else lvglUiShowBmsDetail(bmsData, snapshot.bms_revision);
       break;
     case AppPage::CELLS:
-      lvglUiShowCells(bmsData);
+      if (landscape) wideShowCells(bmsData);
+      else lvglUiShowCells(bmsData);
       break;
     case AppPage::GPS:
-      lvglUiShowGps(runtimeGps);
+      if (landscape) wideShowGps(runtimeGps);
+      else lvglUiShowGps(runtimeGps);
       break;
     case AppPage::SETTINGS: {
       char brightness[12];
-      const char* rotation = snapshot.settings.display_rotation_180 ?
-                             "旋转 180°" : "正常";
+      const char* rotation = orientationText(snapshot.settings.display_orientation);
       char gpsRate[12];
       char slideshow[12];
       snprintf(brightness, sizeof(brightness), "%u%%",
@@ -2125,22 +2221,39 @@ bool app_ui_render(const AppSnapshot& snapshot) {
       }
       const char* apInfo = snapshot.settings.wifi_ap_enabled ?
                            "热点已开启" : "热点已关闭";
-      lvglUiShowSettings(items, std::size(items), snapshot.settings_selected,
-                         snapshot.settings_editing,
-                         wifiInfo, apInfo);
+      if (landscape) {
+        wideShowSettings(items, std::size(items), snapshot.settings_selected,
+                         snapshot.settings_editing, wifiInfo, apInfo);
+      } else {
+        lvglUiShowSettings(items, std::size(items), snapshot.settings_selected,
+                           snapshot.settings_editing, wifiInfo, apInfo);
+      }
       break;
     }
+    case AppPage::BAMBU:
+      showBambu(snapshot.bambu_panel);
+      break;
     case AppPage::GALLERY:
+    case AppPage::CAMERA:
       break;
     case AppPage::NAS: {
-      renderNas(snapshot.nas, snapshot.wifi_connected, snapshot.nas_revision,
-                snapshot.nas_page);
+      if (landscape) {
+        wideShowNas(snapshot.nas, snapshot.nas_revision,
+                    snapshot.nas_page);
+      } else {
+        renderNas(snapshot.nas, snapshot.wifi_connected, snapshot.nas_revision,
+                  snapshot.nas_page);
+      }
       break;
     }
-    case AppPage::CAMERA:
-      // Camera preview writes RGB565 frames directly while LVGL is paused.
-      break;
   }
+  if (statusBar.root) {
+    const lv_color_t background = landscape && snapshot.page == AppPage::NAS ? LANDSCAPE_BG : C_BG;
+    if (!lv_color_eq(lv_obj_get_style_bg_color(statusBar.root, LV_PART_MAIN), background))
+      lv_obj_set_style_bg_color(statusBar.root, background, 0);
+  }
+  if (landscape) updateStatusBarIcons(snapshot.wifi_connected, runtimeGps.valid, bmsData != nullptr);
+  pruneWideViews(landscape);
   lvgl_port_unlock();
   lvgl_port_task_wake(LVGL_PORT_EVENT_USER, nullptr);
   return true;
@@ -2149,8 +2262,10 @@ bool app_ui_render(const AppSnapshot& snapshot) {
 void app_ui_show_message(const char* title, const char* message) {
   if (!ready || !lvgl_port_lock(100)) return;
   createMessageScreen();
-  lv_obj_set_pos(messageBody, 8, 126);
-  lv_obj_set_size(messageBody, 224, lv_font_jkbms_16.line_height);
+  lv_obj_set_pos(messageTitle, 8, display_height() / 2 - 82);
+  lv_obj_set_width(messageTitle, display_width() - 16);
+  lv_obj_set_pos(messageBody, 8, display_height() / 2 - 34);
+  lv_obj_set_size(messageBody, display_width() - 16, lv_font_jkbms_16.line_height);
   lv_label_set_long_mode(messageBody, LV_LABEL_LONG_CLIP);
   lv_obj_set_style_text_font(messageBody, &lv_font_jkbms_16, 0);
   lv_obj_set_style_text_align(messageBody, LV_TEXT_ALIGN_CENTER, 0);
